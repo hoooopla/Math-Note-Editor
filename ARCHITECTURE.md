@@ -243,6 +243,11 @@ Pending saves are flushed before relabeling, changing workspaces, closing tabs w
 
 Server and local-browser writes use replacement rather than editing a file in place. Before destructive changes, the previous file is copied into `.math-note-backups/` while preserving its relative path.
 
+The server retries sharing/permission failures during atomic rename for about
+one second. It never deletes the destination to force replacement, and stops if
+the destination's identity or metadata changes while waiting. Persistent locks
+and unrelated errors retain the existing file and remove the temporary file.
+
 Backup restore swaps the selected backup with the current file, making the operation reversible. Legacy backup locations are migrated when possible. The desktop application also writes its workspace preference atomically in the operating system’s application-data directory.
 
 ## Search and navigation

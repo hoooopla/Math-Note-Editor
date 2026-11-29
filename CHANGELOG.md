@@ -21,5 +21,7 @@
   save failure without weakening authentication for detached frames.
 - Build relabel and image-move previews from current disk contents and retain
   transaction-original versions for undo/redo when an editor cache is stale.
+- Retry briefly locked atomic replacements without deleting the existing file;
+  retain drafts and report the error if replacement continues to fail.
 - Update compatible security dependencies and add production-chunk and packaged
   desktop validation. See the release checklist for remaining verification gaps.

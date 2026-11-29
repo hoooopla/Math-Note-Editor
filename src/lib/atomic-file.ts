@@ -22,6 +22,16 @@ async function syncDirectory(directory: string) {
     }
 }
 
+async function replacementIdentity(filePath: string) {
+    try {
+        const stats = await fs.stat(filePath);
+        return [stats.dev, stats.ino, stats.size, stats.mtimeMs, stats.ctimeMs].join(':');
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+    }
+}
+
 async function replaceFile(targetPath: string, data: string | Buffer, mode?: number) {
     const directory = path.dirname(targetPath);
     await fs.mkdir(directory, { recursive: true });
@@ -36,7 +46,22 @@ async function replaceFile(targetPath: string, data: string | Buffer, mode?: num
         await handle.sync();
         await handle.close();
         handle = null;
-        await fs.rename(temporaryPath, targetPath);
+        // Windows can briefly reject replacement while another process has the
+        // file open. Retry the atomic rename; never unlink the original as a
+        // fallback. Permanent failures still clean up the temporary file below.
+        const originalIdentity = await replacementIdentity(targetPath);
+        for (let attempt = 0; ; attempt++) {
+            if (attempt > 0 && await replacementIdentity(targetPath) !== originalIdentity) {
+                throw Object.assign(new Error('The file changed while waiting to save. Review it before trying again.'), { code: 'ESTALE' });
+            }
+            try {
+                await fs.rename(temporaryPath, targetPath);
+                break;
+            } catch (error) {
+                if (attempt >= 8 || !['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code || '')) throw error;
+                await new Promise(resolve => setTimeout(resolve, Math.min(10 * 2 ** attempt, 200)));
+            }
+        }
         await syncDirectory(directory);
     } catch (error) {
         await handle?.close().catch(() => {});
