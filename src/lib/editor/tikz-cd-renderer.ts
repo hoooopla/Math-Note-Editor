@@ -1,11 +1,32 @@
-/** The source remains ordinary display math; only its rendering backend changes. */
-export function isTikzCdMath(source: string) {
-    const opening = /^\s*\\begin\{tikzcd\}(?:\[[^\r\n]*\])?/.exec(source);
-    if (!opening) return false;
-    const closing = '\\end{tikzcd}';
-    const end = source.indexOf(closing, opening[0].length);
-    return end >= 0 && source.slice(end + closing.length).trim() === '';
+export const TIKZ_LIBRARIES = [
+    'arrows', 'arrows.meta', 'positioning', 'calc', 'fit', 'backgrounds',
+    'shapes.geometric', 'shapes.misc', 'decorations.pathreplacing',
+    'decorations.markings', 'patterns', 'matrix', 'quotes', 'angles',
+    'intersections', 'trees'
+] as const;
+
+function withoutComments(source: string) {
+    return source.replace(/\\[\s\S]|%[^\r\n]*/g, token => token.startsWith('%') ? '' : token);
 }
+
+/** One display diagram, optionally preceded by library declarations. The
+ * preamble is kept separate so libraries load before the document begins. */
+export function parseTikzMath(source: string) {
+    let body = withoutComments(source).trim();
+    const libraries: string[] = [];
+    while (body.startsWith('\\usetikzlibrary')) {
+        const declaration = /^\\usetikzlibrary\s*\{([^{}]*)\}/.exec(body);
+        if (!declaration) return null;
+        libraries.push(...declaration[1].split(',').map(name => name.trim()).filter(Boolean));
+        body = body.slice(declaration[0].length).trimStart();
+    }
+    const environment = /^\\begin\{(tikzcd|tikzpicture)\}/.exec(body)?.[1] as 'tikzcd' | 'tikzpicture' | undefined;
+    if (!environment || !body.endsWith(`\\end{${environment}}`)) return null;
+    return { environment, body, libraries: [...new Set(libraries)] };
+}
+
+export function isTikzMath(source: string) { return parseTikzMath(source) !== null; }
+export function isTikzCdMath(source: string) { return parseTikzMath(source)?.environment === 'tikzcd'; }
 
 /** Translate the string expansions shared with KaTeX into TeX definitions. */
 export function tikzMacroDefinitions(macros: Record<string, string>): string {
@@ -41,7 +62,7 @@ export function tikzMacroDefinitions(macros: Record<string, string>): string {
     return result;
 }
 
-type Pending = { id: number; source: string; macroDefinitions: string; cacheKey: string; signal?: AbortSignal; onAbort?: () => void;
+type Pending = { id: number; source: string; libraries: string[]; environment: 'tikzcd' | 'tikzpicture'; macroDefinitions: string; cacheKey: string; signal?: AbortSignal; onAbort?: () => void;
     resolve: (value: string) => void; reject: (error: Error) => void };
 const results = new Map<string, string>();
 const MAX_RESULTS = 64;
@@ -75,6 +96,17 @@ function embeddedFont(family: string) {
 }
 
 async function selfContainedSvg(svg: string) {
+    // Some TeX-driver features compile but emit references to absent SVG
+    // definitions (notably patterned fills). Never present that as a complete
+    // drawing: the missing region can carry mathematical meaning.
+    const ids = new Set([...svg.matchAll(/\bid=(["'])([^"']+)\1/g)].map(match => match[2]));
+    const references = [
+        ...[...svg.matchAll(/\b(?:xlink:)?href=(["'])#([^"']+)\1/g)].map(match => match[2]),
+        ...[...svg.matchAll(/url\(\s*["']?#([^\s)'";]+)/g)].map(match => match[1])
+    ];
+    if (references.some(id => !ids.has(id))) {
+        throw new Error('The bundled renderer cannot preserve this SVG feature (a pattern, marker, or other referenced shape). Simplify the drawing; no incomplete image is shown.');
+    }
     const families = [...new Set([...svg.matchAll(/font-family=(["'])([a-z0-9]+)\1/gi)]
         .map(match => match[2].toLowerCase()))]
         .filter(family => /^(?:cm|eu|msa|msb)[a-z0-9]+$/.test(family));
@@ -99,10 +131,10 @@ async function finish(error?: Error, svg?: string) {
         if (job.signal?.aborted) return;
         // Match the app's dark math palette without shifting intentionally
         // colored arrows (a CSS invert filter would change every color).
-        const darkSvg = svg
+        const themedSvg = job.environment === 'tikzpicture' ? svg : svg
             .replace(/(["'])(?:#fff(?:fff)?|white)\1/gi, '$1#1a1d23$1')
             .replace(/(["'])(?:#000(?:000)?|black)\1/gi, '$1#fff$1');
-        const image = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(darkSvg)}`;
+        const image = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(themedSvg)}`;
         results.delete(job.cacheKey);
         results.set(job.cacheKey, image);
         while (results.size > MAX_RESULTS) results.delete(results.keys().next().value!);
@@ -119,7 +151,7 @@ function runNext() {
     active = queue.shift();
     if (!active) return;
     frame.contentWindow.postMessage({ mathNoteTikz: true, id: active.id, source: active.source,
-        macroDefinitions: active.macroDefinitions }, '*');
+        macroDefinitions: active.macroDefinitions, libraries: active.libraries }, '*');
     timer = setTimeout(() => {
         // A timed-out engine may still be working. Restart it rather than
         // delivering a late image to the next job.
@@ -157,8 +189,12 @@ function onMessage(event: MessageEvent) {
     } else void finish(new Error('Diagram renderer returned invalid SVG.'));
 }
 
-export function renderTikzCd(source: string, macros: Record<string, string> = {}, signal?: AbortSignal): Promise<string> {
+export function renderTikzDiagram(source: string, macros: Record<string, string> = {}, signal?: AbortSignal): Promise<string> {
     if (source.length > 50_000) return Promise.reject(new Error('Diagram source is too large.'));
+    const parsed = parseTikzMath(source);
+    if (!parsed) return Promise.reject(new Error('Use one complete tikzpicture or tikzcd environment.'));
+    const unsupported = parsed.libraries.filter(name => !(TIKZ_LIBRARIES as readonly string[]).includes(name));
+    if (unsupported.length) return Promise.reject(new Error(`Unsupported TikZ library: ${unsupported.join(', ')}. Available libraries: ${TIKZ_LIBRARIES.join(', ')}.`));
     let macroDefinitions: string;
     try {
         macroDefinitions = tikzMacroDefinitions(macros);
@@ -171,7 +207,8 @@ export function renderTikzCd(source: string, macros: Record<string, string> = {}
     if (signal?.aborted) return Promise.reject(new DOMException('Rendering cancelled.', 'AbortError'));
     ensureFrame();
     return new Promise((resolve, reject) => {
-        const job: Pending = { id: ++sequence, source, macroDefinitions, cacheKey, signal, resolve, reject };
+        const job: Pending = { id: ++sequence, source: parsed.body, libraries: parsed.libraries, environment: parsed.environment,
+            macroDefinitions, cacheKey, signal, resolve, reject };
         if (signal) {
             job.onAbort = () => {
                 const index = queue.indexOf(job);
@@ -184,3 +221,6 @@ export function renderTikzCd(source: string, macros: Record<string, string> = {}
         runNext();
     });
 }
+
+// Existing integrations can keep their commutative-diagram entry point.
+export const renderTikzCd = renderTikzDiagram;

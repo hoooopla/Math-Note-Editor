@@ -1,6 +1,48 @@
 import { markdownLanguage } from '@codemirror/lang-markdown';
 import { BlockData } from '../store';
-import { parseEmbeddedLinks, resolveEmbeddedLabel } from './embedded-link-syntax';
+import { parseEmbeddedLinks } from './embedded-link-syntax';
+
+type OutlineEvent = { kind: 'heading'; from: number; level: number; title: string }
+    | { kind: 'standout' | 'inline'; from: number; label: string; alias?: string; open: boolean; relative: boolean };
+const parsedOutlines = new Map<string, { content: string; events: OutlineEvent[] }>();
+const MAX_CACHED_OUTLINES = 80;
+const MAX_CACHED_SOURCE_CHARS = 4_000_000;
+let cachedSourceChars = 0;
+
+export function clearContentOutlineCache() { parsedOutlines.clear(); cachedSourceChars = 0; }
+
+function sourceEvents(id: string, content: string): OutlineEvent[] {
+    const cached = parsedOutlines.get(id);
+    if (cached?.content === content) {
+        parsedOutlines.delete(id);
+        parsedOutlines.set(id, cached);
+        return cached.events;
+    }
+    const events: OutlineEvent[] = [];
+    markdownLanguage.parser.parse(content).iterate({ enter(node) {
+        const match = /^ATXHeading([1-6])$/.exec(node.name);
+        if (!match) return;
+        const title = content.slice(node.from, node.to).replace(/^\s{0,3}#{1,6}[ \t]*/, '').replace(/[ \t]+#+[ \t]*$/, '').trim();
+        if (title) events.push({ kind: 'heading', from: node.from, level: Number(match[1]), title });
+    } });
+    for (const link of parseEmbeddedLinks(content)) events.push({
+        kind: link.standout ? 'standout' : 'inline', from: link.from,
+        label: link.label, alias: link.alias, open: link.open, relative: link.relative
+    });
+    events.sort((a, b) => a.from - b.from);
+    if (cached) cachedSourceChars -= cached.content.length;
+    parsedOutlines.delete(id);
+    if (content.length <= MAX_CACHED_SOURCE_CHARS) {
+        parsedOutlines.set(id, { content, events });
+        cachedSourceChars += content.length;
+        while (parsedOutlines.size > MAX_CACHED_OUTLINES || cachedSourceChars > MAX_CACHED_SOURCE_CHARS) {
+            const oldest = parsedOutlines.keys().next().value!;
+            cachedSourceChars -= parsedOutlines.get(oldest)!.content.length;
+            parsedOutlines.delete(oldest);
+        }
+    }
+    return events;
+}
 
 export interface OutlineNode {
     key: string;
@@ -13,27 +55,17 @@ export interface OutlineNode {
     path: { blockId: string; from: number }[];
     children: OutlineNode[];
     unloaded?: boolean;
+    // A collapsed branch still has potential children even when this layer
+    // deliberately omits them. Loaded empty branches become ordinary leaves.
+    expandable?: boolean;
 }
 
-export function buildContentOutline(rootId: string, blocksById: Record<string, BlockData>, idsByLabel: Record<string, string>): OutlineNode[] {
+export function buildContentOutline(rootId: string, blocksById: Record<string, BlockData>, idsByLabel: Record<string, string>, cachedContent: (id: string) => string | undefined = () => undefined, visitEmbedded: (key: string, open: boolean) => boolean = () => true): OutlineNode[] {
     const visit = (blockId: string, path: OutlineNode['path'], visited: Set<string>): OutlineNode[] => {
         const block = blocksById[blockId];
-        if (!block?.content) return [];
-        const content = block.content;
-        const events: ({ kind: 'heading'; from: number; level: number; title: string } | { kind: 'standout' | 'inline'; from: number; label: string; title: string })[] = [];
-        // Use CodeMirror's Markdown grammar so # inside code fences is not a heading.
-        markdownLanguage.parser.parse(content).iterate({ enter(node) {
-            const match = /^ATXHeading([1-6])$/.exec(node.name);
-            if (!match) return;
-            const title = content.slice(node.from, node.to).replace(/^\s{0,3}#{1,6}[ \t]*/, '').replace(/[ \t]+#+[ \t]*$/, '').trim();
-            if (title) events.push({ kind: 'heading', from: node.from, level: Number(match[1]), title });
-        } });
-        for (const link of parseEmbeddedLinks(content)) {
-            const label = resolveEmbeddedLabel(link, block.label);
-            const target = blocksById[idsByLabel[label]];
-            events.push({ kind: link.standout ? 'standout' : 'inline', from: link.from, label, title: link.alias || target?.title || label });
-        }
-        events.sort((a, b) => a.from - b.from);
+        const content = block?.content ?? cachedContent(blockId);
+        if (!block || !content) return [];
+        const events = sourceEvents(blockId, content);
         const roots: OutlineNode[] = [];
         const headings: OutlineNode[] = [];
         for (const event of events) {
@@ -43,14 +75,20 @@ export function buildContentOutline(rootId: string, blocksById: Record<string, B
                 (headings.at(-1)?.children || roots).push(node);
                 headings.push(node);
             } else {
-                const targetId = idsByLabel[event.label];
+                const label = event.relative ? `${block.label}${event.label}` : event.label;
+                const targetId = idsByLabel[label];
                 const target = blocksById[targetId];
+                const title = event.alias || target?.title || label;
                 const nextPath = [...path, { blockId: targetId, from: event.from }];
+                const key = `${rootId}:${path.map(p => `${p.blockId}@${p.from}`).join('/')}:${blockId}:e${event.from}`;
+                const canVisit = !!target && !visited.has(targetId);
+                const includeChildren = canVisit && visitEmbedded(key, event.open);
+                const unloaded = canVisit && target.content === undefined && cachedContent(targetId) === undefined;
+                const children = includeChildren ? visit(targetId, nextPath, new Set([...visited, targetId])) : [];
                 const node: OutlineNode = {
-                    key: `${rootId}:${path.map(p => `${p.blockId}@${p.from}`).join('/')}:${blockId}:e${event.from}`,
-                    kind: event.kind, title: event.title, blockId, from: event.from, path,
-                    children: target && !visited.has(targetId) ? visit(targetId, nextPath, new Set([...visited, targetId])) : [],
-                    unloaded: !!target && target.content === undefined && !visited.has(targetId)
+                    key, kind: event.kind, title, blockId, from: event.from, path,
+                    children, unloaded,
+                    expandable: canVisit && (!includeChildren || unloaded || children.length > 0)
                 };
                 (headings.at(-1)?.children || roots).push(node);
             }

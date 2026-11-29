@@ -4,15 +4,23 @@
   "description": "A local-first, block-based mathematical note editor.",
   "author": "Math Note Editor contributors",
   "private": true,
-  "version": "1.1.5",
+  "version": "1.2.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "dev:test": "tsx server.ts --test-mode",
     "test:e2e": "playwright test --grep-invert @stress",
+    "test:real-workspace": "npm run build && playwright test --config=playwright.real-workspace.config.ts",
     "test:stress:browser": "playwright test --grep @stress tests/stress.spec.ts",
     "test:stress:desktop": "node scripts/stress-desktop.mjs",
+    "test:security": "node --import tsx --test scripts/server-boundary.test.ts scripts/desktop-session.test.cjs",
+    "test:desktop-security": "node scripts/smoke-desktop-security.mjs",
+    "test:packaged-desktop": "node scripts/smoke-packaged-desktop.mjs",
+    "test:release": "npm run build && playwright test --config=playwright.release.config.ts",
     "test:atomic-saves": "tsx --test scripts/atomic-file.test.ts",
+    "test:prefetch": "node --import tsx --test scripts/embedded-prefetch.test.ts",
+    "test:syntax": "node --import tsx --test scripts/parsed-link-cache.test.ts scripts/note-display-core.test.mjs",
+    "test:perf:browser": "npm run build && playwright test --config=playwright.performance.config.ts",
     "test:desktop-server": "node scripts/smoke-desktop-server.mjs",
     "build": "vite build",
     "build:analyze": "VITE_BUNDLE_ANALYZE=true vite build",
@@ -24,7 +32,8 @@
     "preview": "vite preview",
     "start": "node server.ts --production",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit && npm run lint:strict",
+    "lint:strict": "tsc --project tsconfig.strict.json"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.1",
@@ -61,6 +70,8 @@
     "@types/express": "^4.17.21",
     "@types/katex": "^0.16.8",
     "@types/node": "^22.14.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
     "@types/uuid": "^10.0.0",
     "@types/wicg-file-system-access": "^2023.10.7",
     "electron": "^44.3.0",
@@ -103,8 +114,8 @@
     }
   },
   "overrides": {
-    "body-parser": "1.20.8",
-    "qs": "6.16.0",
+    "body-parser": "1.20.9",
+    "qs": "6.17.1",
     "node-domexception": "file:./packages/node-domexception"
   }
 }

@@ -105,6 +105,23 @@ test('a failed undo retains the edit and can be retried', async ({ page, request
     await expect.poll(async () => (await readNote(request, note.id)).content).toBe('saved body');
 });
 
+test('undo waits for an in-flight save and uses its acknowledged revision', async ({ page, request }) => {
+    const note = await createNote(request, unique('undo-inflight'), 'original body', 'In-flight undo note');
+    await openApp(page);
+    const editor = await openNote(page, note.label);
+    await page.route(`**/api/blocks/${note.id}`, async route => {
+        if (route.request().method() === 'PUT' && route.request().postDataJSON()?.content === 'edited body') {
+            await new Promise(resolve => setTimeout(resolve, 450));
+        }
+        await route.continue();
+    });
+    await editor.fill('edited body');
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect.poll(async () => (await readNote(request, note.id)).content).toBe('original body');
+    await expect(editor).toContainText('original body');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
 test('a new edit after undo clears the old redo branch', async ({ page, request }) => {
     const note = await createNote(request, unique('redo-branch'), 'original', 'Redo branch note');
     await openApp(page);
@@ -284,6 +301,33 @@ test('safe relabel, including incoming references, is one reversible step', asyn
     expect((await readNote(request, source.id)).content).toContain(`[[${newLabel}]]`);
 });
 
+test('relabel undo and redo retain external changes when the client source cache is stale', async ({ page, request }) => {
+    const oldLabel = unique('stale-old'), newLabel = unique('stale-new');
+    const target = await createNote(request, oldLabel, 'target body', 'Stale target');
+    const source = await createNote(request, unique('stale-source'), `Cached [[${oldLabel}]]`, 'Cached title');
+    await page.route('**/api/events', route => route.abort());
+    await openApp(page);
+    await openNote(page, source.label);
+    await expect(page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first()).toContainText('Cached');
+    await openNote(page, target.label);
+    const fresh = await (await request.get(`/api/blocks/${source.id}`)).json();
+    expect((await request.put(`/api/blocks/${source.id}`, { data: {
+        ...fresh, baseRevision: fresh.revision, title: 'External title', content: `External text [[${oldLabel}]]`
+    } })).ok()).toBe(true);
+    await page.getByTestId(`block-metadata-header-${target.id}`).dblclick();
+    await page.getByLabel('Block label', { exact: true }).fill(newLabel);
+    await page.getByLabel('Save block metadata').click();
+    await page.getByRole('button', { name: /Rename node|Move and rename subtree/ }).click();
+    await page.getByRole('dialog', { name: 'Tree transformation complete' }).getByRole('button', { name: 'Done' }).click();
+    for (const [direction, label] of [['Undo', oldLabel], ['Redo', newLabel]] as const) {
+        await page.getByRole('button', { name: direction, exact: true }).click();
+        await confirmHistory(page, direction);
+        await expect.poll(() => readNote(request, source.id)).toMatchObject({
+            title: 'External title', content: `External text [[${label}]]`
+        });
+    }
+});
+
 test('a combined title and label change undoes as one step', async ({ page, request }) => {
     const oldLabel = unique('combined-old');
     const newLabel = unique('combined-new');
@@ -326,7 +370,13 @@ test('moving an image across notes can be undone and redone', async ({ page, req
     expect((await request.post('/api/assets', { data: { filePath: oldPath, content: gif } })).ok()).toBeTruthy();
     const first = await createNote(request, unique('image-first'), `![first](${oldPath})`, 'First image note');
     const second = await createNote(request, unique('image-second'), `<img src="${oldPath}" alt="second" />`, 'Second image note');
+    await page.route('**/api/events', route => route.abort());
     await openApp(page);
+    await openNote(page, first.label);
+    const fresh = await (await request.get(`/api/blocks/${first.id}`)).json();
+    expect((await request.put(`/api/blocks/${first.id}`, { data: {
+        ...fresh, baseRevision: fresh.revision, content: `External image edit ![first](${oldPath})`
+    } })).ok()).toBe(true);
     await page.getByLabel('Open settings').click();
     const settings = page.getByRole('dialog', { name: 'Editor Settings' });
     await settings.getByText('Manage Assets', { exact: true }).first().click();
@@ -345,6 +395,7 @@ test('moving an image across notes can be undone and redone', async ({ page, req
     await page.keyboard.press('ControlOrMeta+z');
     await confirmHistory(page, 'Undo');
     await expect.poll(async () => (await readNote(request, first.id)).content).toContain(oldPath);
+    expect((await readNote(request, first.id)).content).toContain('External image edit');
     await expect.poll(async () => (await readNote(request, second.id)).content).toContain(oldPath);
     expect((await request.get(`/api/${oldPath}`)).ok()).toBe(true);
     expect((await request.get(`/api/${newPath}`)).ok()).toBe(false);
@@ -353,6 +404,7 @@ test('moving an image across notes can be undone and redone', async ({ page, req
     await page.keyboard.press('ControlOrMeta+Shift+z');
     await confirmHistory(page, 'Redo');
     await expect.poll(async () => (await readNote(request, first.id)).content).toContain(newPath);
+    expect((await readNote(request, first.id)).content).toContain('External image edit');
     await expect.poll(async () => (await readNote(request, second.id)).content).toContain(newPath);
     expect((await request.get(`/api/${newPath}`)).ok()).toBe(true);
 });

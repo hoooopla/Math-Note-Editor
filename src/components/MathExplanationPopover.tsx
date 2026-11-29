@@ -1,3 +1,4 @@
+import { attachExplanation, type ExplanationFocus } from '../lib/math-explanation-focus';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ExternalLink, X } from 'lucide-react';
@@ -7,10 +8,9 @@ export interface OpenMathExplanation {
     target: HTMLElement;
     content: string;
     math: string;
+    keyboard?: boolean;
+    focus?: ExplanationFocus;
 }
-
-let nextPopoverId = 0;
-const openPopoverIds: number[] = [];
 
 interface Props extends OpenMathExplanation {
     macros: Record<string, string>;
@@ -20,18 +20,12 @@ interface Props extends OpenMathExplanation {
     onOpenTab: () => void;
 }
 
-export function MathExplanationPopover({ target, content, math, macros, parentLabel, visitedLabels, onClose, onOpenTab }: Props) {
+export function MathExplanationPopover({ target, content, math, macros, parentLabel, visitedLabels, focus, onClose, onOpenTab }: Props) {
     const cardRef = useRef<HTMLElement>(null);
     const [position, setPosition] = useState({ left: 12, top: 12, maxHeight: 620, ready: false });
-    const [popoverId] = useState(() => ++nextPopoverId);
-
     useLayoutEffect(() => {
-        openPopoverIds.push(popoverId);
-        return () => {
-            const index = openPopoverIds.indexOf(popoverId);
-            if (index >= 0) openPopoverIds.splice(index, 1);
-        };
-    }, [popoverId]);
+        if (position.ready && focus && cardRef.current) attachExplanation(focus, cardRef.current);
+    }, [position.ready, focus]);
 
     useLayoutEffect(() => {
         // Make room below the selected symbol near the viewport edge. Display
@@ -78,26 +72,26 @@ export function MathExplanationPopover({ target, content, math, macros, parentLa
                 path.some(item => item instanceof Element && item.matches('.math-explanation-popover'))) return;
             onClose();
         };
-        const escape = (event: KeyboardEvent) => {
-            if (event.key !== 'Escape' || openPopoverIds.at(-1) !== popoverId) return;
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation();
-            onClose(true);
-        };
         document.addEventListener('pointerdown', outside, true);
-        document.addEventListener('keydown', escape, true);
         return () => {
             document.removeEventListener('pointerdown', outside, true);
-            document.removeEventListener('keydown', escape, true);
         };
-    }, [target, onClose, popoverId]);
+    }, [target, onClose]);
 
     return createPortal(
         <section ref={cardRef} className="math-explanation-popover" data-explanation-popover="true"
-            role="dialog" aria-label={`Explanation for ${math}`}
+            id={focus?.id} tabIndex={-1} role="dialog" aria-modal="false" aria-label={`Explanation for ${math}`}
+            onKeyDown={event => {
+                if (event.target !== event.currentTarget || event.ctrlKey || event.metaKey || event.altKey) return;
+                const body = event.currentTarget.querySelector<HTMLElement>('.math-explanation-body');
+                if (!body) return;
+                const distance = ({ ArrowDown: 40, ArrowUp: -40, PageDown: body.clientHeight * 0.85,
+                    PageUp: -body.clientHeight * 0.85, Home: -body.scrollHeight, End: body.scrollHeight })[event.key];
+                if (distance === undefined) return;
+                event.preventDefault(); event.stopPropagation(); body.scrollBy({ top: distance });
+            }}
             style={{ left: position.left, top: position.top, maxHeight: position.maxHeight,
-                zIndex: 10050 + popoverId, visibility: position.ready ? 'visible' : 'hidden' }}>
+                zIndex: 10050 + (focus?.layer || 0), visibility: position.ready ? 'visible' : 'hidden' }}>
             <header className="math-explanation-header">
                 <span>Explanation</span>
                 <div>

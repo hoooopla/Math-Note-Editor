@@ -13,15 +13,25 @@ import { createBlocksViewFixture } from "./src/lib/blocks-view-fixture";
 import { validateAssetPath } from "./src/lib/asset-reference";
 import { assetMoveRevisionInput, buildAssetMovePlan, replaceAssetImageReferences, AssetMovePlan } from "./src/lib/safe-asset-move";
 import { imageSignatureMatches, validateImageFilename, validateImageUpload } from "./src/lib/image-upload-policy";
+import { localListenHost, localRequestBoundary } from './src/lib/server-request-boundary';
 
 const app = express();
 const portArgumentIndex = process.argv.indexOf("--port");
 const requestedPort = portArgumentIndex >= 0 ? Number(process.argv[portArgumentIndex + 1]) : 3000;
 const PORT = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort <= 65535 ? requestedPort : 3000;
-const HOST = process.env.MATH_NOTE_DESKTOP === "true" ? "127.0.0.1" : (process.env.HOST || "127.0.0.1");
+const isDesktop = process.env.MATH_NOTE_DESKTOP === 'true';
+const HOST = localListenHost(isDesktop ? '127.0.0.1' : process.env.HOST);
+const desktopToken = isDesktop ? process.env.MATH_NOTE_DESKTOP_TOKEN : undefined;
+if (isDesktop && (!desktopToken || !/^[a-f0-9]{64}$/.test(desktopToken))) {
+    throw new Error('The desktop server must be started by the app with a fresh session credential.');
+}
 const isProduction = process.env.NODE_ENV === "production" || process.argv.includes("--production");
 const isTestMode = process.argv.includes("--test-mode");
+app.use(localRequestBoundary(PORT, desktopToken));
 app.use(express.json({ limit: '20mb' }));
+if (isDesktop) app.get('/registerSW.js', (_req, res) => {
+    res.type('application/javascript').send('// Desktop serves its bundled app directly.');
+});
 
 // A workspace is portable between the web server and desktop app. Markdown
 // notes live at its root, with shared settings in setting/settings.json and
@@ -50,6 +60,16 @@ let testWorkspaceSession: { openTabs: string[]; activeTab: string | null; locked
 const testAssets = new Map<string, { buffer: Buffer; contentType: string }>();
 const testRecoveryDrafts = new Map<string, Record<string, unknown>>();
 const assetWriteLocks = new Map<string, Promise<void>>();
+let settingsWriteTail: Promise<void> = Promise.resolve();
+
+async function withSettingsWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = settingsWriteTail;
+    let release = () => {};
+    settingsWriteTail = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    try { return await operation(); }
+    finally { release(); }
+}
 
 async function withAssetWriteLock<T>(assetPath: string, operation: () => Promise<T>): Promise<T> {
     const previous = assetWriteLocks.get(assetPath) || Promise.resolve();
@@ -296,6 +316,28 @@ const blockIdToFileMap = new Map<string, string>();
 const pendingBlockLabels = new Set<string>();
 const blockWriteQueues = new Map<string, Promise<void>>();
 let relabelInProgress = false;
+let activeWorkspaceWrites = 0;
+const workspaceWriteWaiters: Array<() => void> = [];
+
+function waitForWorkspaceWrites() {
+    if (activeWorkspaceWrites === 0) return Promise.resolve();
+    return new Promise<void>(resolve => workspaceWriteWaiters.push(resolve));
+}
+
+// A transformation blocks new writes and waits for all active handlers to
+// complete before taking its snapshot. Count handler completion, not socket
+// closure: a disconnected client can leave an asynchronous write running.
+function trackWorkspaceWrite(handler: (req: express.Request, res: express.Response) => Promise<unknown>) {
+    return async (req: express.Request, res: express.Response) => {
+        if (relabelInProgress) return res.status(409).json({ error: 'A workspace transformation is currently running' });
+        activeWorkspaceWrites++;
+        try { await handler(req, res); }
+        finally {
+            activeWorkspaceWrites--;
+            if (activeWorkspaceWrites === 0) workspaceWriteWaiters.splice(0).forEach(resolve => resolve());
+        }
+    };
+}
 
 function relabelRevision(blocks: BlockData[]) {
     const snapshot = blocks
@@ -312,8 +354,7 @@ async function createRelabelPlan(oldPrefixInput: unknown, newPrefixInput: unknow
             .filter(([, block]) => block.content !== undefined)
             .map(([id]) => id)
     );
-    await mapWithConcurrency(Array.from(blocksMap.keys()), 16, ensureBlockContent);
-    const blocks = Array.from(blocksMap.values()).filter((block): block is BlockData & { content: string } => block.content !== undefined);
+    const blocks = await readTransformationBlocks();
     const plan = buildSafeRelabelPlan(blocks, oldPrefix, newPrefix);
     plan.revision = relabelRevision(blocks);
     plan.signature = crypto.createHash("sha256").update(relabelPlanSignatureInput(plan)).digest("hex");
@@ -332,28 +373,39 @@ function restoreLazyBlockBodies(loadedBefore: Set<string>) {
 async function writeRelabelTransaction(updatedBlocks: BlockData[]) {
     if (isTestMode) return;
     const originalFileMap = new Map(blockIdToFileMap);
-    const snapshots = new Map<string, string>();
-    for (const block of updatedBlocks) {
-        const filename = originalFileMap.get(block.id);
-        if (filename) snapshots.set(block.id, await fs.readFile(path.join(BLOCKS_DIR, filename), "utf-8"));
-    }
+    const written: Array<{ block: BlockData; filename: string; snapshot: string }> = [];
     try {
-        for (const block of updatedBlocks) await writeBlockToFile(block);
-    } catch (error) {
         for (const block of updatedBlocks) {
-            const originalFilename = originalFileMap.get(block.id);
-            const currentFilename = blockIdToFileMap.get(block.id);
-            if (currentFilename && currentFilename !== originalFilename) {
-                await fs.unlink(path.join(BLOCKS_DIR, currentFilename)).catch(() => {});
-            }
-            const snapshot = snapshots.get(block.id);
-            if (originalFilename && snapshot !== undefined) {
-                await ensureDir(path.dirname(path.join(BLOCKS_DIR, originalFilename)));
-                await atomicWriteFile(path.join(BLOCKS_DIR, originalFilename), snapshot, { backup: false });
-            }
+            await withBlockWriteLock(block.id, async () => {
+                const filename = originalFileMap.get(block.id);
+                if (!filename) throw new Error(`The file for “${block.title}” is missing.`);
+                const current = await readCurrentBlock(block.id);
+                if (!current || !block.revision || current.revision !== block.revision) {
+                    throw new Error(`“${block.title}” changed during the transformation. Review it again.`);
+                }
+                const snapshot = await fs.readFile(path.join(BLOCKS_DIR, filename), 'utf8');
+                await writeBlockToFileUnlocked(block);
+                written.push({ block, filename, snapshot });
+            });
+        }
+    } catch (error) {
+        const rollbackErrors: string[] = [];
+        for (const { block, filename, snapshot } of written.reverse()) {
+            try {
+                await withBlockWriteLock(block.id, async () => {
+                    const current = await readCurrentBlock(block.id);
+                    if (!current || current.revision !== blockRevision(block)) {
+                        throw new Error('the file changed again after this transaction wrote it');
+                    }
+                    await atomicWriteFile(path.join(BLOCKS_DIR, filename), snapshot, { backup: false });
+                });
+            } catch (rollbackError) { rollbackErrors.push(`${block.title}: ${String(rollbackError)}`); }
         }
         blockIdToFileMap.clear();
         for (const [id, filename] of originalFileMap) blockIdToFileMap.set(id, filename);
+        if (rollbackErrors.length) {
+            throw new Error(`${String(error)} Rollback left these notes for review: ${rollbackErrors.join('; ')}`);
+        }
         throw error;
     }
 }
@@ -453,6 +505,13 @@ async function readCurrentBlock(id: string): Promise<BlockData | null> {
     return block;
 }
 
+async function readTransformationBlocks() {
+    // A watcher can deliver an external edit after the user requests a fresh
+    // preview. Transaction snapshots must read disk even for cached bodies.
+    const blocks = await mapWithConcurrency(Array.from(blocksMap.keys()), 16, readCurrentBlock);
+    return blocks.filter((block): block is BlockData & { content: string } => block?.content !== undefined);
+}
+
 async function initBlocks() {
     blocksMap.clear();
     blockIdToFileMap.clear();
@@ -525,9 +584,8 @@ async function initBlocks() {
     }
 }
 
-app.post("/api/assets", express.json({limit: '20mb'}), async (req, res) => {
+app.post("/api/assets", express.json({limit: '20mb'}), trackWorkspaceWrite(async (req, res) => {
     try {
-        if (relabelInProgress) return res.status(409).json({ error: 'A workspace transformation is currently running' });
         const { filePath, content, overwrite } = req.body;
         const { normalized, target: absolutePath } = safeWorkspaceRelativePath(filePath);
         if (!normalized.startsWith('assets/') || normalized === 'assets') return res.status(400).json({error: "Invalid asset path"});
@@ -559,7 +617,7 @@ app.post("/api/assets", express.json({limit: '20mb'}), async (req, res) => {
     } catch (e) {
         res.status(400).json({ error: String(e) });
     }
-});
+}));
 
 async function listWorkspaceAssets(): Promise<string[]> {
         const assetsPath = path.join(BLOCKS_DIR, "assets");
@@ -594,8 +652,7 @@ async function createAssetMovePlan(sourceInput: string, destinationInput: string
     const bytes = testAsset?.buffer || await fs.readFile(target).catch(() => null);
     const sourceVersion = bytes ? crypto.createHash('sha256').update(bytes).digest('hex') : '';
     const loadedBefore = new Set(Array.from(blocksMap.entries()).filter(([, block]) => block.content !== undefined).map(([id]) => id));
-    await mapWithConcurrency(Array.from(blocksMap.keys()), 16, ensureBlockContent);
-    const blocks = Array.from(blocksMap.values()).filter((block): block is BlockData & { content: string } => block.content !== undefined);
+    const blocks = await readTransformationBlocks();
     const assets = await listWorkspaceAssets();
     const plan = buildAssetMovePlan(blocks, assets, sourceInput, destinationInput, sourceVersion);
     for (const impact of plan.impacts) impact.fileName = blockIdToFileMap.get(impact.blockId);
@@ -619,6 +676,7 @@ app.post('/api/assets/move/commit', async (req, res) => {
     relabelInProgress = true;
     let loadedBefore: Set<string> | null = null;
     try {
+        await waitForWorkspaceWrites();
         const prepared = await createAssetMovePlan(req.body?.source, req.body?.destination);
         const { plan, blocks, bytes, testAsset } = prepared;
         loadedBefore = prepared.loadedBefore;
@@ -649,7 +707,8 @@ app.post('/api/assets/move/commit', async (req, res) => {
             if (testAsset) testAssets.delete(plan.source.slice('assets/'.length));
             else { await backupWorkspaceFile(sourceTarget); await fs.unlink(sourceTarget); }
         } catch { warning = 'The notes now use the new image, but the original could not be removed. Both copies remain; remove the old one after checking the workspace.'; }
-        res.json({ plan, updatedBlocks, warning });
+        const changedIds = new Set(updatedBlocks.map(block => block.id));
+        res.json({ plan, updatedBlocks, previousBlocks: blocks.filter(block => changedIds.has(block.id)), warning });
     } catch (error) {
         notifyClients({ type: 'reload' });
         res.status(500).json({ error: String(error) });
@@ -794,12 +853,31 @@ app.put('/api/recovery/:id', async (req, res) => {
 app.delete('/api/recovery/:id', async (req, res) => {
     try {
         const id = String(req.params.id || '');
+        const expected = req.body?.expectedUpdatedAt;
+        if (expected !== undefined && (typeof expected !== 'number' || !Number.isFinite(expected))) {
+            return res.status(400).json({ error: 'Invalid recovery draft version' });
+        }
+        let changed = false;
         await withBlockWriteLock(id, async () => {
-            if (isTestMode) testRecoveryDrafts.delete(id);
-            else await fs.unlink(recoveryPath(id)).catch(error => {
-                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-            });
+            if (isTestMode) {
+                const current = testRecoveryDrafts.get(id);
+                if (current && expected !== undefined && Number(current.updatedAt) > expected) { changed = true; return; }
+                testRecoveryDrafts.delete(id);
+            } else {
+                const target = recoveryPath(id);
+                if (expected !== undefined) {
+                    const current = await fs.readFile(target, 'utf-8').then(text => JSON.parse(text) as { updatedAt?: number }).catch(error => {
+                        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+                        throw error;
+                    });
+                    if (current && Number(current.updatedAt) > expected) { changed = true; return; }
+                }
+                await fs.unlink(target).catch(error => {
+                    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+                });
+            }
         });
+        if (changed) return res.status(409).json({ error: 'This recovery draft changed while it was being reviewed. Review drafts again to see its latest version.' });
         res.json({ success: true });
     } catch (error) { res.status(500).json({ error: String(error) }); }
 });
@@ -813,10 +891,14 @@ app.post("/api/settings", async (req, res) => {
             delete testSettings.workspaceSession;
             return res.json({ success: true });
         }
-        const settingDir = path.join(WORKSPACE_DIR, "setting");
-        await ensureDir(settingDir);
-        const settingsPath = path.join(settingDir, "settings.json");
-        await writeWorkspaceFile(settingsPath, JSON.stringify(req.body || {}, null, 2));
+        await withSettingsWriteLock(async () => {
+            const settingDir = path.join(WORKSPACE_DIR, "setting");
+            await ensureDir(settingDir);
+            const settingsPath = path.join(settingDir, "settings.json");
+            const current = JSON.parse(await fs.readFile(settingsPath, 'utf8').catch(() => '{}'));
+            const next = { ...(req.body || {}), workspaceSession: current.workspaceSession || req.body?.workspaceSession };
+            await writeWorkspaceFile(settingsPath, JSON.stringify(next, null, 2));
+        });
         res.json({ success: true });
     } catch (e) {
         res.status(500).json({ error: String(e) });
@@ -832,10 +914,12 @@ app.post('/api/workspace/session', async (req, res) => {
             if (req.body?.persistForTest === true) testWorkspaceSession = { openTabs, activeTab, lockedTabs };
             return res.json({ success: true });
         }
-        const settingsPath = path.join(WORKSPACE_DIR, 'setting', 'settings.json');
-        const current = JSON.parse(await fs.readFile(settingsPath, 'utf8').catch(() => '{}'));
-        await ensureDir(path.dirname(settingsPath));
-        await writeWorkspaceFile(settingsPath, JSON.stringify({ ...current, workspaceSession: { openTabs, activeTab, lockedTabs } }, null, 2));
+        await withSettingsWriteLock(async () => {
+            const settingsPath = path.join(WORKSPACE_DIR, 'setting', 'settings.json');
+            const current = JSON.parse(await fs.readFile(settingsPath, 'utf8').catch(() => '{}'));
+            await ensureDir(path.dirname(settingsPath));
+            await writeWorkspaceFile(settingsPath, JSON.stringify({ ...current, workspaceSession: { openTabs, activeTab, lockedTabs } }, null, 2));
+        });
         res.json({ success: true });
     } catch (e) { res.status(500).json({ error: String(e) }); }
 });
@@ -848,26 +932,32 @@ app.get('/api/backups', async (_req, res) => {
 });
 
 app.post('/api/backups/restore', async (req, res) => {
+    if (relabelInProgress) return res.status(409).json({ error: 'Another workspace transformation is running' });
+    relabelInProgress = true;
     try {
+        await waitForWorkspaceWrites();
         if (isTestMode) return res.status(403).json({ error: 'Backup restore is disabled in test mode' });
         const { normalized, target } = safeWorkspaceRelativePath(req.body?.path);
         const backupPath = path.join(BACKUP_DIR, `${normalized}.bak`);
-        const backupContents = await fs.readFile(backupPath);
-        const currentContents = await fs.readFile(target).catch(() => null);
-        await ensureDir(path.dirname(target));
-        await atomicWriteFile(target, backupContents, { backup: false });
-        if (currentContents) await atomicWriteFile(backupPath, currentContents, { backup: false });
+        await withSettingsWriteLock(async () => {
+            const backupContents = await fs.readFile(backupPath);
+            const currentContents = await fs.readFile(target).catch(() => null);
+            await ensureDir(path.dirname(target));
+            await atomicWriteFile(target, backupContents, { backup: false });
+            if (currentContents) await atomicWriteFile(backupPath, currentContents, { backup: false });
+        });
         await initBlocks();
         notifyClients({ type: 'reload' });
         res.json({ success: true });
     } catch (e) { res.status(500).json({ error: String(e) }); }
+    finally { relabelInProgress = false; }
 });
 
-app.post("/api/workspace/duplicate-labels/:id/resolve", async (req, res) => {
+app.post("/api/workspace/duplicate-labels/:id/resolve", trackWorkspaceWrite(async (req, res) => {
     try {
-        if (relabelInProgress) return res.status(409).json({ error: "A tree transformation is currently running" });
         const id = req.params.id;
-        const existing = await ensureBlockContent(id);
+        await withBlockWriteLock(id, async () => {
+        const existing = await readCurrentBlock(id);
         if (!existing) return res.status(404).json({ error: "Block not found" });
         const duplicateCount = Array.from(blocksMap.values())
             .filter(block => normalizeBlockLabel(block.label) === existing.label).length;
@@ -886,20 +976,21 @@ app.post("/api/workspace/duplicate-labels/:id/resolve", async (req, res) => {
             references: computeReferences(existing.content || ""),
             hasContent: (existing.content || "").trim().length > 0
         };
-        await writeBlockToFile(updated);
+        await writeBlockToFileUnlocked(updated);
         updated.revision = blockRevision(updated);
         blocksMap.set(id, updated);
         notifyClients({ type: "update", block: updated });
         res.json(blockMetadata(updated));
+        });
     } catch (e) {
         res.status(500).json({ error: String(e) });
     }
-});
+}));
 
-app.post("/api/workspace/duplicate-labels/:id/undo-resolve", async (req, res) => {
+app.post("/api/workspace/duplicate-labels/:id/undo-resolve", trackWorkspaceWrite(async (req, res) => {
     try {
-        if (relabelInProgress) return res.status(409).json({ error: "A tree transformation is currently running" });
-        const existing = await ensureBlockContent(req.params.id);
+        await withBlockWriteLock(req.params.id, async () => {
+        const existing = await readCurrentBlock(req.params.id);
         const currentLabel = normalizeBlockLabel(metadataText(req.body.currentLabel));
         const oldLabel = normalizeBlockLabel(metadataText(req.body.oldLabel));
         if (!existing || existing.label !== currentLabel ||
@@ -907,13 +998,14 @@ app.post("/api/workspace/duplicate-labels/:id/undo-resolve", async (req, res) =>
             return res.status(409).json({ error: "The duplicate label repair changed since it was recorded" });
         }
         const updated: BlockData = { ...existing, label: oldLabel };
-        await writeBlockToFile(updated);
+        await writeBlockToFileUnlocked(updated);
         updated.revision = blockRevision(updated);
         blocksMap.set(updated.id, updated);
         notifyClients({ type: "update", block: updated });
         res.json(blockMetadata(updated));
+        });
     } catch (error) { res.status(500).json({ error: String(error) }); }
-});
+}));
 
 app.post("/api/relabel/preview", async (req, res) => {
     try {
@@ -931,6 +1023,7 @@ app.post("/api/relabel/commit", async (req, res) => {
     relabelInProgress = true;
     let loadedBefore: Set<string> | null = null;
     try {
+        await waitForWorkspaceWrites();
         const prepared = await createRelabelPlan(req.body.oldPrefix, req.body.newPrefix);
         const { plan, blocks } = prepared;
         loadedBefore = prepared.loadedBefore;
@@ -961,7 +1054,8 @@ app.post("/api/relabel/commit", async (req, res) => {
         for (const block of updatedBlocks) block.revision = blockRevision(block);
         for (const block of updatedBlocks) blocksMap.set(block.id, block);
         for (const block of updatedBlocks) notifyClients({ type: "update", block });
-        res.json({ plan, updatedBlocks });
+        const changedIds = new Set(updatedBlocks.map(block => block.id));
+        res.json({ plan, updatedBlocks, previousBlocks: blocks.filter(block => changedIds.has(block.id)) });
     } catch (e) {
         res.status(500).json({ error: String(e) });
     } finally {
@@ -970,9 +1064,8 @@ app.post("/api/relabel/commit", async (req, res) => {
     }
 });
 
-app.post("/api/blocks", async (req, res) => {
+app.post("/api/blocks", trackWorkspaceWrite(async (req, res) => {
     try {
-        if (relabelInProgress) return res.status(409).json({ error: "A tree transformation is currently running" });
         const id = uuidv4();
         const title = normalizeBlockTitle(metadataText(req.body.title, "New Block"));
         const label = normalizeBlockLabel(metadataText(req.body.label, "block"));
@@ -1002,13 +1095,12 @@ app.post("/api/blocks", async (req, res) => {
     } catch (e) {
         res.status(500).json({ error: String(e) });
     }
-});
+}));
 
 // Undo of a deletion must restore the original identity so existing embedded
 // references and open tabs still point at the same note.
-app.post("/api/blocks/restore", async (req, res) => {
+app.post("/api/blocks/restore", trackWorkspaceWrite(async (req, res) => {
     try {
-        if (relabelInProgress) return res.status(409).json({ error: "A tree transformation is currently running" });
         const id = req.body?.id;
         if (typeof id !== "string" || !id || id.length > 256) {
             return res.status(400).json({ error: "A valid note ID is required" });
@@ -1044,11 +1136,10 @@ app.post("/api/blocks/restore", async (req, res) => {
     } catch (e) {
         res.status(500).json({ error: String(e) });
     }
-});
+}));
 
-app.put("/api/blocks/:id", async (req, res) => {
+app.put("/api/blocks/:id", trackWorkspaceWrite(async (req, res) => {
     try {
-        if (relabelInProgress) return res.status(409).json({ error: "A tree transformation is currently running" });
         const id = req.params.id;
         await withBlockWriteLock(id, async () => {
         const existing = await readCurrentBlock(id);
@@ -1093,7 +1184,7 @@ app.put("/api/blocks/:id", async (req, res) => {
     } catch (e) {
         res.status(500).json({ error: String(e) });
     }
-});
+}));
 
 app.get("/api/blocks/:id/raw", async (req, res) => {
     try {
@@ -1110,9 +1201,8 @@ app.get("/api/blocks/:id/raw", async (req, res) => {
     }
 });
 
-app.delete("/api/blocks/:id", async (req, res) => {
+app.delete("/api/blocks/:id", trackWorkspaceWrite(async (req, res) => {
     try {
-        if (relabelInProgress) return res.status(409).json({ error: "A tree transformation is currently running" });
         const id = req.params.id;
         await withBlockWriteLock(id, async () => {
         const existing = await readCurrentBlock(id);
@@ -1141,7 +1231,7 @@ app.delete("/api/blocks/:id", async (req, res) => {
     } catch (e) {
         res.status(500).json({ error: String(e) });
     }
-});
+}));
 
 app.get("/api/events", (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -1258,7 +1348,12 @@ async function startServer() {
         const vite = await createViteServer({
             // Middleware-mode Vite still binds its default HMR socket when two
             // dev servers run. Give each test server a port derived from HTTP.
-            server: { middlewareMode: true, hmr: isTestMode ? { port: testHmrPort } : undefined },
+            server: {
+                middlewareMode: true,
+                hmr: process.env.DISABLE_HMR === 'true' ? false : {
+                    host: HOST, ...(isTestMode ? { port: testHmrPort } : {})
+                }
+            },
             appType: "spa",
         });
         app.use(vite.middlewares);
@@ -1270,7 +1365,7 @@ async function startServer() {
     }
 
     app.listen(PORT, HOST, () => {
-        console.log(`Server running on http://${HOST}:${PORT}`);
+        console.log(`Server running on http://${HOST === '::1' ? '[::1]' : HOST}:${PORT}`);
         console.log(`Workspace: ${WORKSPACE_DIR}`);
         if (isTestMode) console.log("Test mode enabled: all edits are stored in memory and discarded on exit.");
     });

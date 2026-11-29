@@ -1,4 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { registerExplanation, disposeExplanation, type ExplanationFocus } from '../lib/math-explanation-focus';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { recoverableLazy } from './RecoverableLazy';
 import { EditorState, StateEffect, Compartment, Transaction, Prec, EditorSelection } from "@codemirror/state";
 import { EditorView, keymap, drawSelection, dropCursor } from "@codemirror/view";
 import { search } from "@codemirror/search";
@@ -6,9 +8,10 @@ import { markdown } from "@codemirror/lang-markdown";
 import { mathMarkdownExtension } from "../lib/editor/math-markdown-extension";
 import { headingPlugin, removeHeadingPrefix } from "../lib/editor/heading-plugin";
 import { headingFolding } from "../lib/editor/heading-fold";
-import { foldState } from "@codemirror/language";
+import { foldState, foldedRanges, unfoldEffect } from "@codemirror/language";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { defaultKeymap, cursorLineStart, cursorLineEnd, selectLineStart, selectLineEnd } from "@codemirror/commands";
+import { setEmbeddedObjectSelection } from "../lib/editor/embedded-object-selection";
 import { mathPlugin, livePreviewMacros, editorFocusField, setEditorFocus, parsedRangesField, blockMathDecorationField, mathTooltipField, autoClosingDollarField, updateAutoClosingDollar, isDollarEscaped } from "../lib/editor/katex-plugin";
 import { findHighlightField } from "../lib/editor/find-highlight";
 import { autocompletion, closeBrackets, closeBracketsKeymap, acceptCompletion, completionStatus, closeCompletion, startCompletion } from "@codemirror/autocomplete";
@@ -22,12 +25,23 @@ import { imagePlugin } from "../lib/editor/image-plugin";
 import { urlPlugin } from "../lib/editor/url-plugin";
 import { autoReplaceFilter } from "../lib/editor/auto-replace";
 import { registerEditorBoundaryHandlers, unregisterEditorBoundaryHandlers } from "../lib/editor/editor-boundary-registry";
-import { findActiveEmbeddedTarget } from "../lib/embedded-link-syntax";
+import { findActiveEmbeddedTarget, resolveEmbeddedLabel } from "../lib/embedded-link-syntax";
 import { scheduleEmbeddedDescendantPrefetch } from "../lib/embedded-prefetch";
 import { useStore } from "../store";
+import { historyEditorKey, registerHistorySelectionReader, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelection } from '../lib/editor-history-selection';
+
+function historySelection(state: EditorState): HistorySelection {
+    const object = state.field(embeddedObjectSelectionField, false);
+    return {
+        ranges: state.selection.ranges.map(range => ({ anchor: range.anchor, head: range.head, assoc: range.assoc as -1 | 0 | 1 })),
+        mainIndex: state.selection.mainIndex,
+        // Restore the title edge, never its pending Backspace confirmation.
+        object: object ? { from: object.from, to: object.to, edge: object.edge } : undefined
+    };
+}
 
 let isGlobalMousePressed = false;
-const MathExplanationPopover = lazy(() => import('./MathExplanationPopover').then(module => ({ default: module.MathExplanationPopover })));
+const MathExplanationPopover = recoverableLazy('MathExplanationPopover', () => import('./MathExplanationPopover'), module => module.MathExplanationPopover);
 type OpenExplanation = import('./MathExplanationPopover').OpenMathExplanation;
 const editorStateCache = new Map<string, { doc: string; json: unknown; group?: string }>();
 const MAX_CACHED_EDITOR_STATES = 256;
@@ -86,7 +100,7 @@ export interface CodeMirrorEditorProps {
     isReadOnly?: boolean;
     content: string;
     onBlur: (val: string) => void;
-    onChange?: (val: string) => void;
+    onChange?: (val: string, edit?: HistoryEditorEdit) => void;
     onUp?: (x?: number) => void;
     onDown?: (x?: number) => void;
     isFocused: boolean;
@@ -110,12 +124,15 @@ export interface CodeMirrorEditorProps {
 export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChange, onUp, onDown, isFocused, macros, focusDirection, focusX, focusRequestKey, stateCacheKey, stateCacheGroup, isDormant = false, onFocus, parentLabel, visitedLabels, occurrencePath, onEsc, onImagePaste, onReady, findRoot = false }: CodeMirrorEditorProps) {
     const replayRevision = useStore(state => state.historyState.replayRevision);
     const historyBusy = useStore(state => state.historyState.busy);
+    const selectionRestore = useStore(state => state.historyState.selectionRestore);
     const lastReplayRevisionRef = useRef(replayRevision);
     const containerRef = useRef<HTMLDivElement>(null);
+    const explanationFocusRef = useRef<ExplanationFocus | null>(null);
     const [openExplanation, setOpenExplanation] = useState<OpenExplanation | null>(null);
     const openExplanationRef = useRef<OpenExplanation | null>(null);
     const closeExplanation = useCallback((restoreFocus = false) => {
-        if (restoreFocus && openExplanationRef.current?.target.isConnected) openExplanationRef.current.target.focus();
+        if (explanationFocusRef.current) disposeExplanation(explanationFocusRef.current, restoreFocus);
+        explanationFocusRef.current = null;
         openExplanationRef.current = null;
         setOpenExplanation(null);
     }, []);
@@ -129,13 +146,24 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 closeExplanation();
                 return;
             }
+            closeExplanation();
+            const focus = registerExplanation(explanation.target, !!explanation.keyboard, closeExplanation,
+                () => {
+                    const parent = containerRef.current?.closest<HTMLElement>('.math-explanation-popover');
+                    const editor = parent || containerRef.current?.querySelector<HTMLElement>('.cm-content');
+                    if (editor && !editor.hasAttribute('tabindex')) editor.tabIndex = -1;
+                    editor?.focus({ preventScroll: true });
+                });
+            explanationFocusRef.current = focus;
             openExplanationRef.current = explanation;
-            setOpenExplanation(explanation);
+            setOpenExplanation({ ...explanation, focus });
         };
         const dismiss = () => closeExplanation();
         host.addEventListener('math-explanation-open', open);
         window.addEventListener('math-explanation-dismiss', dismiss);
         return () => {
+            if (explanationFocusRef.current) disposeExplanation(explanationFocusRef.current, false);
+            explanationFocusRef.current = null;
             host.removeEventListener('math-explanation-open', open);
             window.removeEventListener('math-explanation-dismiss', dismiss);
         };
@@ -156,6 +184,16 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
     const onReadyRef = useRef(onReady);
     const stateCacheGroupRef = useRef(stateCacheGroup);
     stateCacheGroupRef.current = stateCacheGroup;
+    const editorOrigin = (): HistoryEditorOrigin | undefined => blockId && stateCacheGroupRef.current ? {
+        tabId: stateCacheGroupRef.current, blockId,
+        occurrenceKey: occurrencePathRef.current?.length ? JSON.stringify(occurrencePathRef.current) : null
+    } : undefined;
+
+    useEffect(() => {
+        const origin = editorOrigin();
+        const view = viewRef.current;
+        if (origin && view && !isReadOnly) return registerHistorySelectionReader(origin, () => historySelection(view.state));
+    }, [blockId, stateCacheGroup, JSON.stringify(occurrencePath), isReadOnly]);
 
     useEffect(() => {
         onReadyRef.current = onReady;
@@ -368,7 +406,8 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
             },
             {
                 key: "Backspace",
-                run: view => runEmbeddedKey(view, "Backspace") || removeHeadingPrefix(view)
+                run: view => runEmbeddedKey(view, "Backspace") || removeHeadingPrefix(view),
+                shift: view => runEmbeddedKey(view, "Backspace") || removeHeadingPrefix(view)
             },
             {
                 key: "Delete",
@@ -461,6 +500,32 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 drawSelection(),
                 dropCursor(),
                 EditorView.lineWrapping,
+                Prec.highest(EditorView.domEventHandlers({
+                    beforeinput: (event, view) => {
+                        // Mobile keyboards can delete through beforeinput
+                        // without sending a Backspace keydown.
+                        if (event.inputType !== "deleteContentBackward" || event.isComposing ||
+                            !runEmbeddedKey(view, "Backspace")) return false;
+                        event.preventDefault();
+                        return true;
+                    },
+                    keydown: (event, view) => {
+                        const selected = view.state.field(embeddedObjectSelectionField, false);
+                        if (!selected?.deleteArmed) return false;
+                        if (["Shift", "Control", "Alt", "Meta"].includes(event.key)) return false;
+                        if (event.key === "Backspace") {
+                            // Holding Backspace must stop at the reference, not
+                            // turn a repeated keydown into deletion confirmation.
+                            if (!event.repeat) return false;
+                            event.preventDefault();
+                            return true;
+                        }
+                        view.dispatch({ effects: setEmbeddedObjectSelection.of({ ...selected, deleteArmed: false }) });
+                        if (event.key !== "Escape") return false;
+                        event.preventDefault();
+                        return true;
+                    }
+                })),
                 navigationKeymap,
                 customKeymap,
                 keymap.of([{
@@ -705,9 +770,11 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                                             assertInsertable();
                                             view.dispatch({
                                                 changes: { from: selection.from, to: selection.to, insert: text },
-                                                selection: { anchor: selection.from + text.length }
+                                                selection: { anchor: selection.from + text.length },
+                                                userEvent: 'input'
                                             });
-                                            view.focus();
+                                            // The picker restores focus on close. Focusing now
+                                            // would fight its still-active modal focus guard.
                                         }, assertInsertable);
                                         return true;
                                     }
@@ -717,6 +784,10 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                         return false;
                     },
                     mousedown: (e, view) => {
+                        const selected = view.state.field(embeddedObjectSelectionField, false);
+                        if (selected?.deleteArmed) {
+                            view.dispatch({ effects: setEmbeddedObjectSelection.of({ ...selected, deleteArmed: false }) });
+                        }
                         if (e.button !== 0) return false;
                         clearEmbeddedVisualMove(view);
                         const a = (e.target as Element)?.closest('a');
@@ -774,8 +845,14 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                             useStore.getState().separateNextEdit();
                         }
                         locallyClearedRef.current = update.state.doc.length === 0;
-                        onChangeRef.current(update.state.doc.toString());
+                        const origin = editorOrigin();
+                        onChangeRef.current(update.state.doc.toString(), origin ? {
+                            origin, before: historySelection(update.startState), after: historySelection(update.state), userEvent
+                        } : undefined);
                         
+                    }
+                    if (update.selectionSet && !update.docChanged && !useStore.getState().historyState.busy) {
+                        useStore.getState().separateNextEdit();
                     }
                     // Sync only when focus is lost to prevent React from re-rendering the app rapidly
                     if (update.focusChanged && !update.view.hasFocus) {
@@ -968,6 +1045,66 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
         }
     }, [blockId, content, replayRevision]);
 
+    useEffect(() => {
+        const origin = editorOrigin();
+        const view = viewRef.current;
+        if (!selectionRestore || historyBusy || isReadOnly || !view || !origin ||
+            useStore.getState().historyState.selectionRestore !== selectionRestore) return;
+        const active = document.activeElement;
+        const obstructed = active instanceof Element && !view.dom.contains(active) &&
+            !!active.closest('input, textarea, select, [role="dialog"]');
+        const unfoldAt = (from: number, to: number) => {
+            const effects: StateEffect<unknown>[] = [];
+            foldedRanges(view.state).between(from, to, (start, end) => {
+                if (start <= from && end >= from) effects.push(unfoldEffect.of({ from: start, to: end }));
+            });
+            return effects;
+        };
+        if (historyEditorKey(origin) !== historyEditorKey(selectionRestore.origin)) {
+            // Mount only the recorded ancestry. Do not resolve an arbitrary
+            // copy of a block when the original occurrence no longer exists.
+            if (origin.tabId !== selectionRestore.origin.tabId || obstructed) return;
+            const own: string[] = origin.occurrenceKey ? JSON.parse(origin.occurrenceKey) : [];
+            const target: string[] = selectionRestore.origin.occurrenceKey ? JSON.parse(selectionRestore.origin.occurrenceKey) : [];
+            if (own.length >= target.length || !own.every((part, index) => target[index] === part)) return;
+            const segment = target[own.length];
+            const split = segment.lastIndexOf('@');
+            const from = Number(segment.slice(split + 1));
+            const targetId = segment.slice(0, split);
+            const link = view.state.field(parsedLinksField).find(item => item.from === from);
+            if (!link || !link.open || useStore.getState().blockIdByLabel[
+                resolveEmbeddedLabel(link, parentLabelRef.current || '')] !== targetId) return;
+            view.dispatch({ effects: [...unfoldAt(link.from, link.to),
+                EditorView.scrollIntoView(link.from, { y: 'nearest' })] });
+            return;
+        }
+        const length = view.state.doc.length;
+        const clamp = (position: number) => Math.max(0, Math.min(position, length));
+        const saved = selectionRestore.selection;
+        const ranges = saved.ranges.map(range => range.anchor === range.head
+            ? EditorSelection.cursor(clamp(range.head), range.assoc)
+            : EditorSelection.range(clamp(range.anchor), clamp(range.head)));
+        view.dispatch({
+            selection: EditorSelection.create(ranges, saved.mainIndex), scrollIntoView: !obstructed,
+            effects: [...(!obstructed ? unfoldAt(ranges[saved.mainIndex].head, ranges[saved.mainIndex].head) : []),
+                setEmbeddedObjectSelection.of(saved.object && saved.object.to <= length ? saved.object : null)]
+        });
+        useStore.setState(state => ({ historyState: { ...state.historyState, selectionRestore: undefined } }));
+        if (obstructed) return;
+        onFocusRef.current?.();
+        // Let dialog focus-return and embedded activation settle first.
+        requestAnimationFrame(() => {
+            const state = useStore.getState();
+            const active = document.activeElement;
+            if (active instanceof Element && !view.dom.contains(active) && active.closest('input, textarea, select, [role="dialog"]')) return;
+            if (view.dom.isConnected && state.activeTab === origin.tabId && state.activeBlockId === origin.blockId &&
+                state.activeOccurrenceKey === origin.occurrenceKey && state.historyState.replayRevision === replayRevision) {
+                view.contentDOM.focus({ preventScroll: true });
+                scheduleFinalNavigationReveal(view);
+            }
+        });
+    }, [selectionRestore, historyBusy, isReadOnly, content, replayRevision]);
+
     const macrosRef = useRef(macros);
 
     // Parent label, visited labels, and macros dynamic update
@@ -1005,6 +1142,8 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
         data-find-label={parentLabel || ''}
         data-find-root={findRoot ? 'true' : undefined}
     />{openExplanation && <Suspense fallback={null}><MathExplanationPopover
+        recoveryLabel="explanation" onRecoveryClose={() => closeExplanation(true)}
+        onRecoveryRetry={() => { if (explanationFocusRef.current?.keyboard) explanationFocusRef.current.pendingFocus = true; }}
         {...openExplanation} macros={macros} parentLabel={parentLabel} visitedLabels={visitedLabels}
         onClose={closeExplanation}
         onOpenTab={() => {

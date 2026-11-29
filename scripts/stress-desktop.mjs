@@ -44,7 +44,18 @@ try {
   page.on('pageerror', error => failures.push(error.message));
   await page.waitForURL(/^http:\/\/127\.0\.0\.1:\d+\//, { timeout: 45_000 });
   const origin = new URL(page.url()).origin;
-  const runtime = await (await page.request.get(`${origin}/api/runtime`)).json();
+  // Browser requests exercise the main-process credential hook; the API test
+  // client deliberately has no authority to access the desktop server.
+  const request = async (url, data) => {
+    const response = await page.evaluate(async ({ url, data }) => {
+      const result = await fetch(url, data === undefined ? undefined : {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
+      });
+      return { ok: result.ok, text: await result.text() };
+    }, { url, data });
+    return { ok: () => response.ok, text: async () => response.text, json: async () => JSON.parse(response.text) };
+  };
+  const runtime = await (await request(`${origin}/api/runtime`)).json();
   assert.equal(runtime.desktop, true);
   assert.equal(runtime.testMode, false);
   assert.equal(runtime.workspaceName, 'workspace');
@@ -56,9 +67,7 @@ try {
 
   for (const [kind, content] of cases) {
     const label = `test:desktop-stress-${kind}`;
-    const created = await page.request.post(`${origin}/api/blocks`, {
-      data: { title: `Desktop stress ${kind}`, label, content: '' }
-    });
+    const created = await request(`${origin}/api/blocks`, { title: `Desktop stress ${kind}`, label, content: '' });
     assert.equal(created.ok(), true, await created.text());
     const { id } = await created.json();
     // The API-created block may arrive before the desktop store handles its SSE
@@ -74,7 +83,7 @@ try {
     const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
     await editor.waitFor({ state: 'visible' });
     const savedEquals = async expected => {
-      const response = await page.request.get(`${origin}/api/blocks/${id}`);
+      const response = await request(`${origin}/api/blocks/${id}`);
       return response.ok() && (await response.json()).content === expected;
     };
     const metrics = { kind, bytes: Buffer.byteLength(content) };
@@ -103,7 +112,7 @@ try {
     assert.equal(await editor.textContent(), '');
     await editor.evaluate(element => element.blur());
     await poll(() => savedEquals(''), 10_000).catch(async () => {
-      const saved = (await (await page.request.get(`${origin}/api/blocks/${id}`)).json()).content;
+      const saved = (await (await request(`${origin}/api/blocks/${id}`)).json()).content;
       throw new Error(`Bulk deletion left ${saved.length} characters in the desktop note.`);
     });
     metrics.deleteAndSaveMs = Date.now() - deletionStart;

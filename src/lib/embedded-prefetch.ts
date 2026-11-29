@@ -1,10 +1,13 @@
-import { useStore } from "../store";
 import { parseEmbeddedLinks, resolveEmbeddedLabel } from "./embedded-link-syntax";
 
 export const EMBEDDED_PREFETCH_MAX_CONCURRENCY = 4;
 export const EMBEDDED_PREFETCH_MAX_DEPTH = 3;
 export const EMBEDDED_PREFETCH_MAX_BLOCKS = 40;
 export const EMBEDDED_PREFETCH_AHEAD_SCREENS = 4;
+// A small repeated graph is cheap to keep ready. Large graphs load nearby
+// editors first; the outline and search request deeper source on demand.
+export const EMBEDDED_PREFETCH_EAGER_UNIQUE_LIMIT = 5;
+export const EMBEDDED_PREFETCH_EAGER_ROOT_LIMIT = 12;
 
 type PrefetchPriority = "viewport" | "descendant";
 type QueuedPrefetch = {
@@ -13,9 +16,30 @@ type QueuedPrefetch = {
     order: number;
 };
 
+interface EmbeddedPrefetchState {
+    blocksById: Record<string, { content?: string }>;
+    blockIdByLabel: Record<string, string>;
+    blockLoadErrors: Record<string, string>;
+    openTabs: string[];
+    loadBlockContent: (id: string) => Promise<void>;
+}
+
+let getState: (() => EmbeddedPrefetchState) | undefined;
+
+/** The workspace owns note state; prefetch only owns scheduling and budgets. */
+export function configureEmbeddedPrefetch(readState: () => EmbeddedPrefetchState) {
+    getState = readState;
+}
+
+function currentState() {
+    if (!getState) throw new Error("Embedded prefetch must be configured by the workspace store.");
+    return getState();
+}
+
 const queue = new Map<string, QueuedPrefetch>();
 const inFlight = new Set<string>();
 const pendingPromises = new Map<string, Promise<void>>();
+const eagerIdsByRoot = new Map<string, Set<string>>();
 let workspaceGeneration = 0;
 let enqueueOrder = 0;
 
@@ -43,7 +67,7 @@ export function scheduleEmbeddedBlockPrefetch(
     // A failed automatic load remains an explicit, retryable UI state. Do not
     // let another viewport/prefetch effect immediately hide the error by
     // issuing an unrequested second attempt.
-    if (useStore.getState().blockLoadErrors[id]) return Promise.resolve();
+    if (currentState().blockLoadErrors[id]) return Promise.resolve();
     const generation = workspaceGeneration;
     const taskKey = `${generation}:${id}`;
     const existing = pendingPromises.get(taskKey);
@@ -83,23 +107,34 @@ export function scheduleEmbeddedBlockPrefetch(
 interface PrefetchContext {
     remaining: number;
     seenIds: Set<string>;
+    eagerIds: Set<string>;
 }
 
 function enqueueOpenDescendants(content: string, parentLabel: string, depth: number, context: PrefetchContext) {
     if (depth > EMBEDDED_PREFETCH_MAX_DEPTH || context.remaining <= 0) return;
-    const state = useStore.getState();
-    for (const link of parseEmbeddedLinks(content)) {
-        if (!link.open || context.remaining <= 0) continue;
+    const state = currentState();
+    const openLinks = parseEmbeddedLinks(content).filter(link => link.open);
+    const uniqueIds = new Set(openLinks.map(link => state.blockIdByLabel[resolveEmbeddedLabel(link, parentLabel)]).filter(Boolean));
+    const eager = uniqueIds.size <= EMBEDDED_PREFETCH_EAGER_UNIQUE_LIMIT;
+    let eagerCount = 0;
+    for (const link of openLinks) {
+        if (context.remaining <= 0) break;
         const label = resolveEmbeddedLabel(link, parentLabel);
         const id = state.blockIdByLabel[label];
         if (!id || context.seenIds.has(id)) continue;
         context.seenIds.add(id);
         context.remaining -= 1;
+        if ((!eager && eagerCount >= EMBEDDED_PREFETCH_EAGER_UNIQUE_LIMIT) ||
+            (!context.eagerIds.has(id) && context.eagerIds.size >= EMBEDDED_PREFETCH_EAGER_ROOT_LIMIT)) {
+            continue;
+        }
+        eagerCount += 1;
+        context.eagerIds.add(id);
         void scheduleEmbeddedBlockPrefetch(id, async () => {
-            const before = useStore.getState().blocksById[id];
-            if (before?.content === undefined) await useStore.getState().loadBlockContent(id);
+            const before = currentState().blocksById[id];
+            if (before?.content === undefined) await currentState().loadBlockContent(id);
         }, "descendant").then(() => {
-            const loaded = useStore.getState().blocksById[id];
+            const loaded = currentState().blocksById[id];
             if (loaded?.content !== undefined && depth < EMBEDDED_PREFETCH_MAX_DEPTH) {
                 enqueueOpenDescendants(loaded.content, label, depth + 1, context);
             }
@@ -108,9 +143,20 @@ function enqueueOpenDescendants(content: string, parentLabel: string, depth: num
 }
 
 export function scheduleEmbeddedDescendantPrefetch(content: string, parentLabel: string, alreadyVisitedIds: string[] = []) {
+    const state = currentState();
+    const rootId = alreadyVisitedIds[0] || state.blockIdByLabel[parentLabel] || parentLabel;
+    for (const id of eagerIdsByRoot.keys()) {
+        if (!state.openTabs.includes(id) && id !== rootId) eagerIdsByRoot.delete(id);
+    }
+    let eagerIds = eagerIdsByRoot.get(rootId);
+    if (!eagerIds) {
+        eagerIds = new Set<string>();
+        eagerIdsByRoot.set(rootId, eagerIds);
+    }
     const context: PrefetchContext = {
         remaining: EMBEDDED_PREFETCH_MAX_BLOCKS,
-        seenIds: new Set(alreadyVisitedIds)
+        seenIds: new Set(alreadyVisitedIds),
+        eagerIds
     };
     enqueueOpenDescendants(content, parentLabel, 1, context);
 }
@@ -121,4 +167,5 @@ export function getEmbeddedPrefetchStateForTests() {
 
 export function resetEmbeddedPrefetchWorkspace() {
     workspaceGeneration += 1;
+    eagerIdsByRoot.clear();
 }

@@ -218,3 +218,36 @@ test('Match note follows the editor fold state without changing the note', async
     await page.getByRole('button', { name: 'Match note' }).click();
     await expect(parent).toHaveAttribute('aria-expanded', 'true');
 });
+
+test('outline loads closed embedded headings one branch at a time', async ({ page, request }) => {
+    const leaf = await (await request.post('/api/blocks', { data: {
+        title: 'Layer leaf', label: 'test:outline-layer-leaf', content: '# Leaf heading\nLeaf body'
+    } })).json();
+    const child = await (await request.post('/api/blocks', { data: {
+        title: 'Layer child', label: 'test:outline-layer-child',
+        content: `# Child heading\n[[@test:outline-layer-leaf]]`
+    } })).json();
+    await request.post('/api/blocks', { data: {
+        title: 'Layer root', label: 'test:outline-layer-root',
+        content: '# Root heading\n[[@test:outline-layer-child]]'
+    } });
+    const loads: string[] = [];
+    page.on('request', request => {
+        if (request.method() === 'GET' && [child.id, leaf.id].some(id => request.url().endsWith(`/api/blocks/${id}`))) loads.push(request.url());
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill('test:outline-layer-root');
+    await search.press('Enter');
+    await page.getByRole('button', { name: 'Open content outline' }).click();
+    const outline = page.getByRole('tree', { name: 'Sections in reading order' });
+    await expect(outline.getByRole('button', { name: 'Root heading', exact: true })).toBeVisible();
+    await expect(outline.getByRole('button', { name: 'Child heading', exact: true })).toHaveCount(0);
+    expect(loads.some(url => url.endsWith(`/api/blocks/${leaf.id}`))).toBe(false);
+    await outline.getByRole('button', { name: 'Expand Layer child' }).click();
+    await expect(outline.getByRole('button', { name: 'Child heading', exact: true })).toBeVisible();
+    expect(loads.some(url => url.endsWith(`/api/blocks/${leaf.id}`))).toBe(false);
+    await outline.getByRole('button', { name: 'Expand Layer leaf' }).click();
+    await expect(outline.getByRole('button', { name: 'Leaf heading', exact: true })).toBeVisible();
+});

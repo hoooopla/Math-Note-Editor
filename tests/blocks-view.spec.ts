@@ -8,7 +8,12 @@ async function start(page: Page, size = 360) {
     expect(await seeded.json()).toMatchObject({ count: size, testMode: true });
     await page.goto('/');
     await page.getByLabel('Close workspace issues').click();
-    await page.getByLabel('Open blocks view').click();
+    if (await page.getByRole('button', { name: 'More tools' }).isVisible()) {
+        await page.getByRole('button', { name: 'More tools' }).click();
+        await page.getByRole('button', { name: 'Blocks View', exact: true }).click();
+    } else {
+        await page.getByLabel('Open blocks view').click();
+    }
     await expect(page.getByRole('heading', { name: 'Blocks View' })).toBeVisible();
 }
 async function find(page: Page, id: string, query: string) {

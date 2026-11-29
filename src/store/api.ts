@@ -8,6 +8,7 @@ import { loadDriveSession, saveDriveSession } from '../lib/drive-session-storage
 import { decodedAssetPath, encodedAssetReference, validateAssetPath } from '../lib/asset-reference';
 import { assetMoveRevisionInput, buildAssetMovePlan, replaceAssetImageReferences, AssetMovePlan } from '../lib/safe-asset-move';
 import { imageSignatureMatches, validateImageFilename, validateImageUpload } from '../lib/image-upload-policy';
+import { localFolderRecoveryId } from '../lib/local-folder-identity';
 
 export { computeReferences, parseFrontmatter } from '../lib/block-metadata';
 
@@ -128,6 +129,7 @@ export function createDefaultEditorSettings(macros: Record<string, string> = {})
 export interface BackendApi {
     mode: "server" | "local" | "google" | "none" | "viewer";
     localFolderName: string | null;
+    localFolderRecoveryId: string | null;
     init: () => Promise<boolean>;
     connectLocalFS: (beforeSwitch?: () => Promise<void>) => Promise<boolean>;
     connectGoogleDrive: (beforeSwitch?: () => Promise<void>) => Promise<{ id: string, name: string }>;
@@ -141,7 +143,7 @@ export interface BackendApi {
     listAssets: () => Promise<string[]>;
     getAssetUrl: (path: string) => Promise<string>;
     previewAssetMove: (source: string, destination: string) => Promise<AssetMovePlan>;
-    commitAssetMove: (plan: AssetMovePlan) => Promise<{ plan: AssetMovePlan; updatedBlocks: BlockData[]; warning?: string }>;
+    commitAssetMove: (plan: AssetMovePlan) => Promise<{ plan: AssetMovePlan; updatedBlocks: BlockData[]; previousBlocks?: BlockData[]; warning?: string }>;
     setViewerFiles: (files: readonly File[]) => void;
     loadBlocks: () => Promise<BlockData[]>;
     loadBlockContent: (id: string) => Promise<BlockData | null>;
@@ -151,11 +153,17 @@ export interface BackendApi {
     repairDuplicateLabel: (id: string, newLabel: string) => Promise<BlockData>;
     undoDuplicateLabelRepair: (id: string, currentLabel: string, oldLabel: string) => Promise<BlockData>;
     previewRelabel: (oldPrefix: string, newPrefix: string) => Promise<SafeRelabelPlan>;
-    commitRelabel: (plan: SafeRelabelPlan) => Promise<{ plan: SafeRelabelPlan, updatedBlocks: BlockData[] }>;
+    commitRelabel: (plan: SafeRelabelPlan) => Promise<{ plan: SafeRelabelPlan, updatedBlocks: BlockData[], previousBlocks?: BlockData[] }>;
     deleteBlock: (id: string, baseRevision?: string) => Promise<void>;
 }
 
+function originalChangedBlocks(blocks: BlockData[], updated: BlockData[]) {
+    const changedIds = new Set(updated.map(block => block.id));
+    return blocks.filter(block => changedIds.has(block.id));
+}
+
 let dirHandle: FileSystemDirectoryHandle | null = null;
+let connectedLocalRecoveryId: string | null = null;
 let useServer = true;
 let inflightKeepaliveBytes = 0;
 const MAX_NOTE_KEEPALIVE_BYTES = 60 * 1024;
@@ -177,6 +185,17 @@ const replaceLocalFile = async (handle: FileSystemFileHandle, contents: string |
     } catch (error) {
         await writable.abort(error).catch(() => {});
         throw error;
+    }
+};
+
+const localTextRevision = async (text: string) => {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+};
+
+const assertLocalRevision = async (handle: FileSystemFileHandle, expected: string) => {
+    if (await localTextRevision(await (await handle.getFile()).text()) !== expected) {
+        throw new Error('This note changed outside the app. Your draft is still in the editor; review the saved file before trying again.');
     }
 };
 
@@ -206,8 +225,10 @@ const backupLocalFile = async (file: LocalBlockFile) => {
     await file.directory.removeEntry(`${file.name}.bak`).catch(() => {});
 };
 
-const writeLocalFile = async (file: LocalBlockFile, contents: string | Blob, createBackup = true) => {
+const writeLocalFile = async (file: LocalBlockFile, contents: string | Blob, createBackup = true, expectedRevision?: string) => {
+    if (expectedRevision) await assertLocalRevision(file.handle, expectedRevision);
     if (createBackup) await backupLocalFile(file);
+    if (expectedRevision) await assertLocalRevision(file.handle, expectedRevision);
     await replaceLocalFile(file.handle, contents);
 };
 
@@ -347,6 +368,7 @@ const getDirectoryForPath = async (root: FileSystemDirectoryHandle, parts: strin
 export const api: BackendApi = {
     mode: "none",
     get localFolderName() { return dirHandle?.name || null; },
+    get localFolderRecoveryId() { return connectedLocalRecoveryId; },
     init: async () => {
         try {
             const res = await fetch('/api/blocks?metaOnly=true');
@@ -370,8 +392,10 @@ export const api: BackendApi = {
             const selected = await window.showDirectoryPicker({ mode: 'readwrite' });
             await beforeSwitch?.();
             await migrateLocalLegacyBackups(selected).catch(error => console.warn('Could not migrate legacy backups', error));
+            const recoveryId = await localFolderRecoveryId(selected);
             if (api.mode === 'google') await googleDriveWorkspace.disconnect();
             dirHandle = selected;
+            connectedLocalRecoveryId = recoveryId;
             useServer = false;
             api.mode = "local";
             return true;
@@ -684,7 +708,7 @@ export const api: BackendApi = {
                 for (const block of written) {
                     const original = blocks.find(candidate => candidate.id === block.id);
                     if (original) {
-                        try { await googleDriveWorkspace.updateBlock(original); }
+                        try { await googleDriveWorkspace.updateBlock({ ...original, revision: block.revision }); }
                         catch (rollbackError) { rollbackErrors.push(`${original.title}: ${String(rollbackError)}`); }
                     }
                 }
@@ -693,22 +717,32 @@ export const api: BackendApi = {
             let warning: string | undefined;
             try { await googleDriveWorkspace.deleteAsset(plan.source); }
             catch { warning = 'The notes now use the new image, but the original could not be removed. Both copies remain; remove the old one after checking the workspace.'; }
-            return { plan, updatedBlocks: written, warning };
+            return { plan, updatedBlocks: written, previousBlocks: originalChangedBlocks(blocks, written), warning };
         }
         const prepared = await Promise.all(updatedBlocks.map(async block => {
             const file = await getFileLocationByBlockId(block.id);
             if (!file) throw new Error(`Could not find the file for “${block.title}”.`);
-            return { block, file, original: await (await file.handle.getFile()).text() };
+            const original = await (await file.handle.getFile()).text();
+            if (!block.revision || await localTextRevision(original) !== block.revision) {
+                throw new Error(`“${block.title}” changed outside the app. Review the image move again.`);
+            }
+            return { block, file, original };
         }));
         const written: typeof prepared = [];
         try {
             for (const item of prepared) {
+                const contents = stringifyFrontmatter({ id: item.block.id, title: item.block.title, label: item.block.label }, item.block.content || '');
+                await writeLocalFile(item.file, contents, true, await localTextRevision(item.original));
+                item.block.revision = await localTextRevision(contents);
                 written.push(item);
-                await writeLocalFile(item.file, stringifyFrontmatter({ id: item.block.id, title: item.block.title, label: item.block.label }, item.block.content || ''));
             }
         } catch (error) {
-            for (const item of written) await replaceLocalFile(item.file.handle, item.original).catch(() => {});
-            throw new Error(`Could not update every note. The original and copied image remain available. ${String(error)}`);
+            const rollbackErrors: string[] = [];
+            for (const item of written) {
+                try { await assertLocalRevision(item.file.handle, item.block.revision!); await replaceLocalFile(item.file.handle, item.original); }
+                catch (rollbackError) { rollbackErrors.push(`${item.block.title}: ${String(rollbackError)}`); }
+            }
+            throw new Error(`Could not update every note. The original and copied image remain available. ${String(error)}${rollbackErrors.length ? ` Rollback could not safely restore ${rollbackErrors.join('; ')}; review those notes.` : ''}`);
         }
         const source = await localAssetLocation(plan.source);
         const handle = await source.directory.getFileHandle(source.name);
@@ -717,7 +751,7 @@ export const api: BackendApi = {
             await backupLocalFile({ handle, directory: source.directory, name: source.name, relativePath: plan.source });
             await source.directory.removeEntry(source.name);
         } catch { warning = 'The notes now use the new image, but the original could not be removed. Both copies remain; remove the old one after checking the workspace.'; }
-        return { plan, updatedBlocks, warning };
+        return { plan, updatedBlocks, previousBlocks: originalChangedBlocks(blocks, updatedBlocks), warning };
     },
     loadBlocks: async () => {
         if (useServer) {
@@ -746,6 +780,7 @@ export const api: BackendApi = {
                             label: normalizeBlockLabel(metadataText(data.label)),
                             references: computeReferences(content),
                             hasContent: content.trim().length > 0,
+                            revision: await localTextRevision(text),
                             _fileMeta: { fileName }
                         });
                     } else if (entry.kind === 'directory') {
@@ -775,12 +810,14 @@ export const api: BackendApi = {
             const entry = await getFileByBlockId(id);
             if (entry) {
                 const file = await entry.getFile();
-                const { data, content } = parseFrontmatter(await file.text());
+                const text = await file.text();
+                const { data, content } = parseFrontmatter(text);
                 return {
                     id: metadataText(data.id, id),
                     title: normalizeBlockTitle(metadataText(data.title)),
                     label: normalizeBlockLabel(metadataText(data.label)),
-                    content
+                    content,
+                    revision: await localTextRevision(text)
                 };
             }
         }
@@ -825,8 +862,9 @@ export const api: BackendApi = {
             }
 
             const fileHandle = await dirHandle.getFileHandle(newFilename, { create: true });
-            await replaceLocalFile(fileHandle, stringifyFrontmatter({ id: block.id, title: block.title, label: block.label }, block.content));
-            return block;
+            const contents = stringifyFrontmatter({ id: block.id, title: block.title, label: block.label }, block.content);
+            await replaceLocalFile(fileHandle, contents);
+            return { ...block, revision: await localTextRevision(contents) };
         }
         throw new Error(api.mode === 'viewer' ? 'Read-only viewer cannot create blocks' : 'No writable backend is connected');
     },
@@ -861,13 +899,14 @@ export const api: BackendApi = {
                 if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
             }
             fileHandle = await dirHandle.getFileHandle(filename, { create: true });
+            const contents = stringifyFrontmatter({ id, title, label }, content);
             try {
-                await replaceLocalFile(fileHandle, stringifyFrontmatter({ id, title, label }, content));
+                await replaceLocalFile(fileHandle, contents);
             } catch (error) {
                 await dirHandle.removeEntry(filename).catch(() => {});
                 throw error;
             }
-            return restored;
+            return { ...restored, revision: await localTextRevision(contents) };
         }
         throw new Error(api.mode === 'viewer' ? 'Read-only viewer cannot restore blocks' : 'No writable backend is connected');
     },
@@ -908,11 +947,13 @@ export const api: BackendApi = {
         if (api.mode === "local" && dirHandle) {
             const location = await getFileLocationByBlockId(id);
             if (location) {
+                if (!block.revision) throw new Error('Reload this note before saving; its base revision is missing.');
                 const contents = stringifyFrontmatter({ id: block.id, title: block.title, label: block.label }, block.content || "");
-                await writeLocalFile(location, contents);
+                await writeLocalFile(location, contents, true, block.revision);
                 
                 // Client-side cascades (simplified for FS mode)
                 block.references = computeReferences(block.content || "");
+                block.revision = await localTextRevision(contents);
                 return { block };
             }
         }
@@ -1039,12 +1080,12 @@ export const api: BackendApi = {
                     for (const updated of [...updatedBlocks].reverse()) {
                         const original = blocks.find(candidate => candidate.id === updated.id);
                         if (!original) continue;
-                        try { await googleDriveWorkspace.updateBlock(original); }
+                        try { await googleDriveWorkspace.updateBlock({ ...original, revision: updated.revision }); }
                         catch (rollbackError) { rollbackErrors.push(`${original.title}: ${String(rollbackError)}`); }
                     }
                     throw new Error(`Rename stopped before every note was updated. ${String(error)}${rollbackErrors.length ? ` Rollback also failed for ${rollbackErrors.join('; ')}. Review those notes in Drive.` : ''}`);
                 }
-                return { plan: current, updatedBlocks };
+                return { plan: current, updatedBlocks, previousBlocks: originalChangedBlocks(blocks, updatedBlocks) };
             }
             const updatedBlocks: BlockData[] = [];
             const prepared: Array<{ file: LocalBlockFile, original: string, updated: BlockData }> = [];
@@ -1061,25 +1102,34 @@ export const api: BackendApi = {
                     references: computeReferences(after.content || ''),
                     hasContent: (after.content || '').trim().length > 0
                 };
-                prepared.push({ file, original: await (await file.handle.getFile()).text(), updated });
+                const original = await (await file.handle.getFile()).text();
+                if (!before.revision || await localTextRevision(original) !== before.revision) {
+                    throw new Error(`“${before.title}” changed outside the app. Review the rename again.`);
+                }
+                prepared.push({ file, original, updated });
                 updatedBlocks.push(updated);
             }
             const written: typeof prepared = [];
             try {
                 for (const item of prepared) {
+                    const contents = stringifyFrontmatter({ id: item.updated.id, title: item.updated.title, label: item.updated.label }, item.updated.content || '');
                     await writeLocalFile(
                         item.file,
-                        stringifyFrontmatter({ id: item.updated.id, title: item.updated.title, label: item.updated.label }, item.updated.content || '')
+                        contents, true, await localTextRevision(item.original)
                     );
+                    item.updated.revision = await localTextRevision(contents);
                     written.push(item);
                 }
             } catch (error) {
+                const rollbackErrors: string[] = [];
                 for (const item of written) {
-                    await replaceLocalFile(item.file.handle, item.original);
+                    try { await assertLocalRevision(item.file.handle, item.updated.revision!); await replaceLocalFile(item.file.handle, item.original); }
+                    catch (rollbackError) { rollbackErrors.push(`${item.updated.title}: ${String(rollbackError)}`); }
                 }
+                if (rollbackErrors.length) throw new Error(`${String(error)} Rollback could not safely restore ${rollbackErrors.join('; ')}; review those notes.`);
                 throw error;
             }
-            return { plan: current, updatedBlocks };
+            return { plan: current, updatedBlocks, previousBlocks: originalChangedBlocks(blocks, updatedBlocks) };
         }
         throw new Error(api.mode === 'viewer' ? 'Read-only viewer cannot relabel blocks' : 'No writable backend is connected');
     },
@@ -1088,11 +1138,14 @@ export const api: BackendApi = {
             const res = await fetch(`/api/blocks/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseRevision }) });
             await requireOk(res, 'Deleting block');
         } else if (api.mode === 'google') {
-            await googleDriveWorkspace.deleteBlock(id);
+            await googleDriveWorkspace.deleteBlock(id, baseRevision);
         } else if (api.mode === "local" && dirHandle) {
             const file = await getFileLocationByBlockId(id);
             if (file) {
+                if (!baseRevision) throw new Error('Reload this note before deleting; its base revision is missing.');
+                await assertLocalRevision(file.handle, baseRevision);
                 await backupLocalFile(file);
+                await assertLocalRevision(file.handle, baseRevision);
                 await file.directory.removeEntry(file.name);
             }
         } else if (api.mode === 'viewer') {

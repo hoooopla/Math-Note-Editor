@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useDialogFocus } from "../lib/use-dialog-focus";
 import { AlertTriangle, ArrowRight, Check, CheckCircle2, ChevronDown, Copy, FileText, GitBranch, Link2, Loader2, X } from "lucide-react";
 import { getOrderedBlocks, useStore } from "../store";
 import { RelabelChangeType, SafeRelabelPlan } from "../lib/safe-relabel";
@@ -114,6 +115,7 @@ function TreeSummary({ plan, after, labels }: { plan: SafeRelabelPlan, after: bo
 }
 
 export function SafeRelabelModal({ oldPrefix, newPrefix, onClose }: SafeRelabelModalProps) {
+    const dialogRef = useRef<HTMLDivElement>(null);
     const blocksRevision = useStore(state => state.blocksRevision);
     const blocks = useMemo(() => getOrderedBlocks(useStore.getState()), [blocksRevision]);
     const previewRelabel = useStore(state => state.previewRelabel);
@@ -121,6 +123,10 @@ export function SafeRelabelModal({ oldPrefix, newPrefix, onClose }: SafeRelabelM
     const [plan, setPlan] = useState<SafeRelabelPlan | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [phase, setPhase] = useState<"loading" | "preview" | "applying" | "complete">("loading");
+    useDialogFocus(dialogRef, true, () => {
+        if (phase === 'preview') onClose(false);
+        if (phase === 'complete') onClose(true);
+    }, phase === 'preview' ? '[aria-label="Close tree transformation"]' : phase === 'complete' ? 'button' : undefined);
     const [currentIndex, setCurrentIndex] = useState(0);
 
     useEffect(() => {
@@ -202,7 +208,7 @@ export function SafeRelabelModal({ oldPrefix, newPrefix, onClose }: SafeRelabelM
         }
     };
 
-    if (phase === "loading") return <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Preparing tree transformation">
+    if (phase === "loading") return <div ref={dialogRef} tabIndex={-1} className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Preparing tree transformation">
         <div className="flex w-[min(92vw,420px)] flex-col items-center rounded-xl border border-outline bg-surface p-8 shadow-2xl">
             <Loader2 className="mb-4 animate-spin text-accent" size={34} />
             <div className="text-lg font-semibold text-primary">Preparing tree transformation…</div>
@@ -210,7 +216,7 @@ export function SafeRelabelModal({ oldPrefix, newPrefix, onClose }: SafeRelabelM
         </div>
     </div>;
 
-    if (phase === "applying") return <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Applying tree transformation">
+    if (phase === "applying") return <div ref={dialogRef} tabIndex={-1} className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Applying tree transformation">
         <div className="w-[min(92vw,520px)] rounded-xl border border-outline bg-surface p-6 shadow-2xl">
             <div className="flex items-center gap-3"><Loader2 className="animate-spin text-accent" size={26} /><div><div className="text-lg font-semibold">Safely transforming the tree…</div><div className="text-sm text-secondary">Updating blocks and checking links</div></div></div>
             <div className="mt-5 h-1.5 overflow-hidden rounded-full bg-outline"><div className="h-full w-2/3 animate-pulse rounded-full bg-accent" /></div>
@@ -224,7 +230,7 @@ export function SafeRelabelModal({ oldPrefix, newPrefix, onClose }: SafeRelabelM
         </div>
     </div>;
 
-    if (phase === "complete" && plan) return <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Tree transformation complete">
+    if (phase === "complete" && plan) return <div ref={dialogRef} tabIndex={-1} className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Tree transformation complete">
         <div className="w-[min(92vw,480px)] rounded-xl border border-emerald-500/30 bg-surface p-7 text-center shadow-2xl">
             <CheckCircle2 className="mx-auto text-emerald-400" size={42}/>
             <h2 className="mt-3 text-xl font-semibold">Tree transformation complete</h2>
@@ -234,7 +240,7 @@ export function SafeRelabelModal({ oldPrefix, newPrefix, onClose }: SafeRelabelM
         </div>
     </div>;
 
-    return <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="safe-relabel-title">
+    return <div ref={dialogRef} tabIndex={-1} className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="safe-relabel-title">
         <div className="flex max-h-[92vh] w-[min(96vw,900px)] flex-col overflow-hidden rounded-xl border border-outline bg-surface shadow-2xl">
             <div className="flex items-start justify-between border-b border-outline px-6 py-5">
                 <div><div className="mb-1 flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-accent"><GitBranch size={15}/>Tree transformation</div><h2 id="safe-relabel-title" className="text-xl font-semibold">{plan ? actionNames[plan.changeType] : "Review change"}</h2><p className="mt-1 text-sm text-secondary">Labels and links are the stored consequences of this structural change.</p></div>

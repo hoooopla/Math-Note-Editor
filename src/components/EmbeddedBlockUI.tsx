@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { createPortal } from "react-dom";
 import { useStore } from "../store";
 import { CodeMirrorEditor } from "./CodeMirrorEditor";
@@ -51,11 +52,12 @@ export interface EmbeddedBlockUIProps {
     isAtStartOfLine?: boolean;
     isKeyboardSelected?: boolean;
     keyboardSelectionEdge?: "before" | "after";
+    isDeleteSelected?: boolean;
     renderPart?: "full" | "title" | "body";
     onRendererReady?: () => void;
 }
 
-export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurrencePath = [], toggleOpen, view, parentReadOnly, stateRef, isAtEndOfLine = false, isAtStartOfLine = false, isKeyboardSelected = false, keyboardSelectionEdge, renderPart = "full", onRendererReady }: EmbeddedBlockUIProps) {
+export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurrencePath = [], toggleOpen, view, parentReadOnly, stateRef, isAtEndOfLine = false, isAtStartOfLine = false, isKeyboardSelected = false, keyboardSelectionEdge, isDeleteSelected = false, renderPart = "full", onRendererReady }: EmbeddedBlockUIProps) {
     const pos = stateRef?.pos;
     const length = stateRef?.length;
     const parsedEmbed = describeEmbeddedPresentation(text, parentLabel);
@@ -68,7 +70,8 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
     // untouched because they are owned by CodeMirror, not this component.
     const compactTerminalSpacing = isAtEndOfLine;
     const keyboardSelectionStyle: React.CSSProperties = isKeyboardSelected ? {
-        outline: "1px dotted rgba(96, 165, 250, 0.92)",
+        outline: isDeleteSelected ? "2px solid var(--color-accent)" : "1px dotted rgba(96, 165, 250, 0.92)",
+        backgroundColor: isDeleteSelected ? "color-mix(in srgb, var(--color-accent) 24%, transparent)" : undefined,
         outlineOffset: "1px",
         borderRadius: 0
     } : {};
@@ -91,11 +94,6 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         />
     ) : null;
     
-    const activePath = useStore(state => state.activePath);
-    const activeOccurrenceKey = useStore(state => state.activeOccurrenceKey);
-    const focusDirection = useStore(state => state.focusDirection);
-    const activeFocusPos = useStore(state => state.activeFocusPos);
-    const activeFocusX = useStore(state => state.activeFocusX);
     const loadBlockContent = useStore(state => state.loadBlockContent);
     const settings = useStore(state => state.settings);
     // This component can change from a missing/closed embed to an open one
@@ -112,10 +110,8 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
     
     const backendMode = useStore(state => state.backendMode);
     const rootBlockId = useStore(state => state.blockIdByLabel[visitedLabels[0]]);
-    const rootBlock = useStore(state => rootBlockId ? state.blocksById[rootBlockId] : undefined);
-    const viewOnlyBlocks = useStore(state => state.viewOnlyBlocks);
-    
-    const rootViewOnly = rootBlock ? (viewOnlyBlocks[rootBlock.id] ?? (backendMode === "viewer")) : false;
+    const rootViewOnly = useStore(state => rootBlockId && state.blocksById[rootBlockId]
+        ? (state.viewOnlyBlocks[rootBlockId] ?? (state.backendMode === "viewer")) : false);
     const targetHasDuplicateLabel = useStore(state => targetBlock
         ? state.workspaceIssues.some(issue => issue.blocks.some(candidate => candidate.id === targetBlock.id))
         : false);
@@ -131,15 +127,21 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         [occurrencePath.join("\u0000"), occurrenceSegment]
     );
     const instanceKey = embeddedPathKey(instanceOccurrencePath);
-    const pathMatches = activePath && activePath.length === instancePath.length && activePath.every((l, i) => l === instancePath[i]);
-    const activeInsideMe = activeOccurrenceKey
-        ? occurrenceKeyContains(instanceKey, activeOccurrenceKey)
-        : !!activePath && activePath.length >= instancePath.length && instancePath.every((label, index) => activePath[index] === label);
-    const activeIsMe = activeOccurrenceKey
-        ? activeOccurrenceKey === instanceKey
-        : pathMatches && (activeFocusPos === null || activeFocusPos === pos);
+    const { activeInsideMe, activeIsMe, globalFocusDirection, activeFocusX } = useStore(useShallow(state => {
+        const pathMatches = state.activePath && state.activePath.length === instancePath.length && state.activePath.every((label, index) => label === instancePath[index]);
+        const activeIsMe = state.activeOccurrenceKey
+            ? state.activeOccurrenceKey === instanceKey
+            : pathMatches && (state.activeFocusPos === null || state.activeFocusPos === pos);
+        return {
+            activeInsideMe: state.activeOccurrenceKey
+                ? occurrenceKeyContains(instanceKey, state.activeOccurrenceKey)
+                : !!state.activePath && state.activePath.length >= instancePath.length && instancePath.every((label, index) => state.activePath![index] === label),
+            activeIsMe,
+            globalFocusDirection: activeIsMe ? state.focusDirection : null,
+            activeFocusX: activeIsMe ? state.activeFocusX : null
+        };
+    }));
     const isFocused = activeIsMe ?? false;
-    const globalFocusDirection = activeIsMe ? focusDirection : null;
     const editorHostRef = useRef<HTMLDivElement>(null);
     const titleNavigationRef = useRef<HTMLElement>(null);
     const bodyNavigationRef = useRef<HTMLElement>(null);
@@ -379,6 +381,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                                 data-embed-nav-title="true"
                                 className="relative flex min-w-0 flex-1 items-center gap-1.5 [&>span]:min-w-0 [&>span]:break-words"
                                 data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
+                                data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
                                 style={{ color, fontSize: `${fontSize}px`, ...keyboardSelectionStyle }}
                             >
                                 <ChevronRight size={fontSize * 0.8} className="shrink-0 opacity-70" />
@@ -407,6 +410,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     data-embed-nav-title="true"
                     className="relative inline border-b-2 border-dotted cursor-pointer mx-1 select-none font-semibold transition-colors opacity-90 hover:opacity-100"
                     data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
+                    data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
                     style={{ color, borderColor: `color-mix(in srgb, ${color} ${underlineOpacity}%, transparent)`, ...keyboardSelectionStyle }}
                     onMouseDown={e => { e.preventDefault(); e.stopPropagation(); }}
                     onClick={handleClick}
@@ -523,8 +527,8 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                         useStore.getState().updateBlock(targetBlock.id, { content: val });
                         void useStore.getState().flushBlock(targetBlock.id);
                     }}
-                    onChange={(val) => {
-                        useStore.getState().updateBlock(targetBlock.id, { content: val });
+                    onChange={(val, edit) => {
+                        useStore.getState().updateBlock(targetBlock.id, { content: val }, edit);
                     }}
                     onUp={handleUp}
                     onDown={handleDown}
@@ -650,6 +654,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                             ref={titleNavigationRef as React.RefObject<HTMLSpanElement>}
                             data-embed-nav-title="true"
                             data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
+                            data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
                             className="relative min-w-0 flex-1 [&>span]:break-words"
                             style={{ color, fontSize: `${fontSize}px`, ...keyboardSelectionStyle }}
                         >
@@ -720,6 +725,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     data-embed-nav-title="true"
                     className="relative inline border-b-2 border-dotted cursor-pointer mx-1 select-none font-semibold transition-colors opacity-90 hover:opacity-100"
                     data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
+                    data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
                     style={{ color, borderColor: `color-mix(in srgb, ${color} ${underlineOpacity}%, transparent)`, ...keyboardSelectionStyle }}
                     onMouseDown={e => { e.preventDefault(); e.stopPropagation(); }}
                     onClick={handleClick}

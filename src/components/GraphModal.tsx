@@ -1,10 +1,12 @@
 import React, { useMemo, useRef, useEffect } from 'react';
 import { getOrderedBlocks, useStore } from '../store';
 import { X } from 'lucide-react';
-import ForceGraph2D from 'react-force-graph-2d';
+import ForceGraph2D, { type NodeObject } from 'react-force-graph-2d';
 import { SidebarTree } from './LabelTree';
 import { splitPath } from '../lib/utils/path';
 import { useDialogFocus } from '../lib/use-dialog-focus';
+
+type NoteGraphNode = NodeObject<{ id: string; name: string; val: number; color: string; blockId: string }>;
 
 export function GraphModal({ isOpen, onClose }: { isOpen: boolean, onClose: () => void }) {
     const blocksRevision = useStore(state => state.blocksRevision);
@@ -42,7 +44,7 @@ export function GraphModal({ isOpen, onClose }: { isOpen: boolean, onClose: () =
             return `hsl(${hue}, 75%, ${lightness}%)`;
         };
 
-        const nodes = blocks.map(b => {
+        const nodes: NoteGraphNode[] = blocks.map(b => {
             const parts = splitPath(b.label);
             const group = parts[0] || 'default';
             const depth = parts.length - 1;

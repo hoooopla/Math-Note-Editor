@@ -89,6 +89,32 @@ async function expectHorizontalTabStrip(page: import('playwright/test').Page, re
 test.describe('iPhone reading', () => {
     test.use(iPhone);
 
+    test('standout titles do not reserve blank rows for hidden controls', async ({ page, request }) => {
+        const first = await (await request.post('/api/blocks', { data: {
+            title: 'First topic', label: 'touch:first-topic', content: 'First body'
+        } })).json();
+        const second = await (await request.post('/api/blocks', { data: {
+            title: 'Second topic', label: 'touch:second-topic', content: 'Second body'
+        } })).json();
+        const root = await (await request.post('/api/blocks', { data: {
+            title: 'Topic list', label: 'touch:topic-list',
+            content: `[[@${first.label}]]\n[[@${second.label}∨]]`
+        } })).json();
+        expect((await request.post('/api/workspace/session', { data: {
+            openTabs: [root.id], activeTab: root.id, persistForTest: true
+        } })).ok()).toBeTruthy();
+        await page.goto('/');
+        const panel = page.locator(`#block-tab-panel-${root.id}`);
+        const rows = panel.locator('.standout-title-row');
+        await expect(rows).toHaveCount(2);
+        for (const row of await rows.all()) {
+            const height = await row.evaluate(element => element.getBoundingClientRect().height);
+            expect(height).toBeLessThan(60);
+        }
+        await rows.first().tap();
+        await expect(panel.getByTestId(`embedded-editor-host-${first.id}`)).toBeVisible();
+    });
+
     test('scrolls open tabs horizontally without vertical movement', async ({ page, request }) => {
         await expectHorizontalTabStrip(page, request);
     });
@@ -139,13 +165,18 @@ test.describe('iPhone reading', () => {
         await expect(content).toHaveAttribute('contenteditable', 'false');
         const toolbar = page.getByTestId('app-toolbar');
         const toolbarWidths = await toolbar.evaluate(element => ({ visible: element.clientWidth, total: element.scrollWidth }));
-        expect(toolbarWidths.total).toBeGreaterThan(toolbarWidths.visible);
+        expect(toolbarWidths.total).toBeLessThanOrEqual(toolbarWidths.visible + 1);
         const searchButton = page.getByRole('button', { name: 'Search', exact: true });
         const searchBounds = await searchButton.boundingBox();
         expect(searchBounds).not.toBeNull();
         expect(searchBounds!.x + searchBounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
-        await toolbar.evaluate(element => { element.scrollLeft = element.scrollWidth; });
-        await expect(page.getByLabel('Open settings')).toBeInViewport();
+        const moreTools = page.getByRole('button', { name: 'More tools' });
+        await expect(moreTools).toBeInViewport();
+        await moreTools.tap();
+        await page.getByRole('button', { name: 'Settings', exact: true }).tap();
+        await expect(page.getByRole('dialog', { name: 'Editor Settings' })).toBeVisible();
+        await page.getByRole('button', { name: 'Close settings' }).tap();
+        await expect(moreTools).toBeFocused();
 
         await panel.getByText('Tap this text and', { exact: false }).first().tap();
         await editor.locator('.cm-math-inline').tap();
@@ -225,5 +256,31 @@ test.describe('narrow desktop', () => {
         const { panel } = await openReadingFixture(page, request);
         await expect(page.getByTestId('mobile-edit-toggle')).toHaveCount(0);
         await expect(panel.locator('.cm-content').first()).toHaveAttribute('contenteditable', 'true');
+    });
+
+    test('keeps all toolbar tools reachable without horizontal overflow', async ({ page, request }) => {
+        await openReadingFixture(page, request);
+        const toolbar = page.getByTestId('app-toolbar');
+        const widths = await toolbar.evaluate(element => ({ visible: element.clientWidth, total: element.scrollWidth }));
+        expect(widths.total).toBeLessThanOrEqual(widths.visible + 1);
+        await page.getByRole('button', { name: 'More tools' }).click();
+        await expect(page.getByRole('button', { name: 'Find in content', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Graph View', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Blocks View', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(page.getByRole('button', { name: 'More tools' })).toBeFocused();
+    });
+
+    test('keeps the original toolbar at medium window widths', async ({ page, request }) => {
+        await page.setViewportSize({ width: 800, height: 700 });
+        await openReadingFixture(page, request);
+        await expect(page.getByRole('button', { name: 'More tools' })).toBeHidden();
+        await expect(page.getByRole('button', { name: 'Open settings' })).toBeInViewport();
+        for (const width of [800, 768]) {
+            await page.setViewportSize({ width, height: 700 });
+            const widths = await page.getByTestId('app-toolbar').evaluate(element => ({ visible: element.clientWidth, total: element.scrollWidth }));
+            expect(widths.total, `toolbar at ${width}px`).toBeLessThanOrEqual(widths.visible + 1);
+        }
     });
 });

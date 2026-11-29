@@ -17,6 +17,7 @@ async function installGoogleDriveMock(
     let settingsVersion = nestedSettings ? 1 : 0;
     let settingsWrites = 0;
     let uploadedImage = false;
+    let trashedNote = false;
     const settingsName = nestedSettings ? 'settings.json' : '.math-note-settings.json';
     const uploadedSettings = (body: string | null) => {
         const match = body?.match(/Content-Type: application\/json; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--math-note-/g);
@@ -66,6 +67,10 @@ async function installGoogleDriveMock(
         if (url.pathname === '/drive/v3/files/image-2' && url.searchParams.get('alt') === 'media') {
             return route.fulfill({ contentType: 'image/gif', body: imageGif });
         }
+        if (url.pathname === '/drive/v3/files/file-1' && request.method() === 'PATCH') {
+            trashedNote = request.postDataJSON()?.trashed === true;
+            return route.fulfill({ json: { id: 'file-1' } });
+        }
         if (url.pathname === '/drive/v3/files/file-1') {
             return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', version: remoteVersion } });
         }
@@ -102,6 +107,7 @@ async function installGoogleDriveMock(
     });
     return {
         patched: () => patched, settings: () => settingsText, settingsWrites: () => settingsWrites,
+        trashedNote: () => trashedNote,
         uploadedImage: () => uploadedImage,
         setRemoteVersion: (value: string) => { remoteVersion = value; },
         setRemoteSettings: (text: string) => { settingsText = text; settingsVersion += 1; }
@@ -147,6 +153,16 @@ test('signs in, picks a folder, loads a note, and saves edits to Drive', async (
     await expect(page.getByRole('button', { name: 'Choose Google Drive Folder' })).toBeVisible();
 });
 
+test('connected Drive controls fit a medium-width toolbar', async ({ page }) => {
+    await installGoogleDriveMock(page);
+    await page.setViewportSize({ width: 768, height: 700 });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    await expect(page.getByText('Shared Math Notes', { exact: true })).toBeVisible();
+    const widths = await page.getByTestId('app-toolbar').evaluate(element => ({ visible: element.clientWidth, total: element.scrollWidth }));
+    expect(widths.total).toBeLessThanOrEqual(widths.visible + 1);
+});
+
 test('reports a blocked Google sign-in popup', async ({ page }) => {
     await page.route('**/api/blocks?metaOnly=true', route => route.abort());
     await page.route('https://accounts.google.com/gsi/client', route => route.fulfill({
@@ -182,10 +198,33 @@ test('renders existing Drive images and uploads new images into the assets folde
     await dialog.getByRole('button', { name: 'figures', exact: true }).click();
     await dialog.getByRole('button', { name: 'Save & insert' }).click();
     await expect.poll(drive.uploadedImage).toBe(true);
+    await expect(dialog).toBeHidden();
+    await expect.poll(drive.patched).toBeGreaterThan(0);
     await editor.press('ArrowRight');
     await expect(images).toHaveCount(3);
     await expect.poll(() => images.evaluateAll(elements => elements.map(element => (element as HTMLImageElement).naturalWidth)))
         .toEqual([1, 2, 2]);
+    await page.keyboard.press('ControlOrMeta+z');
+    const waitForReplay = async () => expect.poll(() => page.evaluate(async () => {
+        const modulePath = '/src/store/index.ts';
+        const { useStore } = await import(/* @vite-ignore */ modulePath);
+        const history = useStore.getState().historyState;
+        return !history.busy && !history.selectionRestore;
+    })).toBe(true);
+    await waitForReplay();
+    await expect(images).toHaveCount(2);
+    await page.keyboard.press('ControlOrMeta+Shift+z');
+    await waitForReplay();
+    await expect.poll(() => editor.evaluate(async element => {
+        const modulePath = '/node_modules/.vite/deps/@codemirror_view.js';
+        const { EditorView } = await import(modulePath);
+        const view = EditorView.findFromDOM(element.closest('.cm-editor')!);
+        return view.state.selection.main.head === view.state.doc.toString().indexOf('>') + 1;
+    })).toBe(true);
+    // Redo correctly restores the insertion caret at the image source edge.
+    // Move into the following prose to return that image to preview mode.
+    await editor.press('ArrowRight');
+    await expect(images).toHaveCount(3);
 });
 
 test('stops instead of overwriting a newer Drive file', async ({ page }) => {
@@ -201,6 +240,47 @@ test('stops instead of overwriting a newer Drive file', async ({ page }) => {
 
     await expect(page.getByRole('alert')).toContainText('changed in Google Drive');
     expect(drive.patched()).toBe(0);
+});
+
+test('rejects an older in-app revision and trashes only a verified Drive version', async ({ page }) => {
+    const drive = await installGoogleDriveMock(page);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    await expect(page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first()).toContainText('Original Drive content');
+    const block = await page.evaluate(async () => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        return await api.loadBlockContent('drive-note');
+    });
+    expect(block?.revision).toBe('1');
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await editor.fill('Newer in-app edit');
+    await editor.blur();
+    await expect.poll(drive.patched).toBe(1);
+    const staleRejected = await page.evaluate(async older => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        try { await api.updateBlock(older!.id, { ...older!, content: 'Stale overwrite' }); return false; }
+        catch { return true; }
+    }, block);
+    expect(staleRejected).toBe(true);
+    expect(drive.patched()).toBe(1);
+    drive.setRemoteVersion('3');
+    const deleteRejected = await page.evaluate(async () => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        try { await api.deleteBlock('drive-note', '2'); return false; }
+        catch { return true; }
+    });
+    expect(deleteRejected).toBe(true);
+    expect(drive.trashedNote()).toBe(false);
+    drive.setRemoteVersion('2');
+    await page.evaluate(async () => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        await api.deleteBlock('drive-note', '2');
+    });
+    expect(drive.trashedNote()).toBe(true);
 });
 
 test('Drive conflict draft survives reload and keeps the newer file when copied', async ({ page }) => {

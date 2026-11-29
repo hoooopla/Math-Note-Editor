@@ -1,10 +1,22 @@
-import { spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright';
+
+const authHeader = 'x-math-note-session';
+const credentials = new Map();
+const fetch = (url, options = {}) => {
+  const token = credentials.get(new URL(url).origin);
+  if (!token) throw new Error('Unrecognized test server origin.');
+  const headers = new Headers(options.headers);
+  headers.set(authHeader, token);
+  return globalThis.fetch(url, { ...options, headers });
+};
 
 const projectDir = path.resolve(import.meta.dirname, '..');
 const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'math-note-desktop-smoke-'));
@@ -36,11 +48,14 @@ async function waitForServer(url) {
 
 const port = await availablePort();
 const url = `http://127.0.0.1:${port}`;
+const token = randomBytes(32).toString('hex');
+credentials.set(url, token);
 const server = spawn(process.execPath, [path.join(projectDir, 'desktop-server', 'server.cjs'), '--production', '--port', String(port)], {
   cwd: projectDir,
   env: {
     ...process.env,
     MATH_NOTE_DESKTOP: 'true',
+    MATH_NOTE_DESKTOP_TOKEN: token,
     MATH_NOTE_WORKSPACE: workspace,
     MATH_NOTE_DIST_DIR: path.join(projectDir, 'dist')
   },
@@ -49,6 +64,28 @@ const server = spawn(process.execPath, [path.join(projectDir, 'desktop-server', 
 
 try {
   await waitForServer(url);
+  const originalFiles = await fs.readdir(workspace);
+  const originalNotes = await Promise.all(originalFiles.filter(file => file.endsWith('.md')).map(async file => [file, await fs.readFile(path.join(workspace, file), 'utf8')]));
+  for (const [environment, message] of [
+    [{ MATH_NOTE_DESKTOP: 'true', MATH_NOTE_DESKTOP_TOKEN: '' }, /fresh session credential/],
+    [{ MATH_NOTE_DESKTOP: 'false', HOST: '0.0.0.0' }, /local connections only/]
+  ]) {
+    const invalid = spawnSync(process.execPath, [path.join(projectDir, 'desktop-server', 'server.cjs'), '--production'], {
+      cwd: projectDir, encoding: 'utf8', timeout: 5000,
+      env: { ...process.env, MATH_NOTE_WORKSPACE: workspace, ...environment }
+    });
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, message);
+  }
+  for (const resource of ['/', '/api/runtime', '/api/blocks', '/api/events', '/registerSW.js']) {
+    assert.equal((await globalThis.fetch(url + resource)).status, 401, resource);
+  }
+  assert.equal((await globalThis.fetch(url + '/api/blocks', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', [authHeader]: '0'.repeat(64) },
+    body: JSON.stringify({ title: 'Unauthorized', label: 'unauthorized', content: 'must not save' })
+  })).status, 401);
+  assert.deepEqual(await fs.readdir(workspace), originalFiles);
+  for (const [file, contents] of originalNotes) assert.equal(await fs.readFile(path.join(workspace, file), 'utf8'), contents);
   const runtime = await (await fetch(`${url}/api/runtime`)).json();
   if (!runtime.desktop || runtime.testMode) throw new Error(`Unexpected runtime response: ${JSON.stringify(runtime)}`);
 
@@ -231,21 +268,25 @@ try {
   await once(server, 'exit');
   const restartedPort = await availablePort();
   const restartedUrl = `http://127.0.0.1:${restartedPort}`;
+  const restartedToken = randomBytes(32).toString('hex');
+  credentials.delete(url);
+  credentials.set(restartedUrl, restartedToken);
   const restarted = spawn(process.execPath, [path.join(projectDir, 'desktop-server', 'server.cjs'), '--production', '--port', String(restartedPort)], {
     cwd: projectDir,
-    env: { ...process.env, MATH_NOTE_DESKTOP: 'true', MATH_NOTE_WORKSPACE: workspace, MATH_NOTE_DIST_DIR: path.join(projectDir, 'dist') },
+    env: { ...process.env, MATH_NOTE_DESKTOP: 'true', MATH_NOTE_DESKTOP_TOKEN: restartedToken, MATH_NOTE_WORKSPACE: workspace, MATH_NOTE_DIST_DIR: path.join(projectDir, 'dist') },
     stdio: 'inherit'
   });
   let browser;
   try {
     await waitForServer(restartedUrl);
+    assert.equal((await globalThis.fetch(restartedUrl + '/api/runtime', { headers: { [authHeader]: token } })).status, 401);
     const drafts = await (await fetch(`${restartedUrl}/api/recovery`)).json();
     if (drafts.drafts?.[0]?.content !== restartDraft.content) throw new Error('The recovery draft did not survive a desktop server restart.');
     if (drafts.errors?.length !== 1 || !drafts.errors[0].includes('damaged.json')) {
       throw new Error('The damaged disk record was not reported alongside the valid draft.');
     }
     browser = await chromium.launch();
-    const page = await browser.newPage();
+    const page = await browser.newPage({ extraHTTPHeaders: { [authHeader]: restartedToken } });
     await page.goto(restartedUrl);
     await page.getByRole('dialog', { name: 'Review saved drafts' }).getByText('Draft across desktop restart').waitFor();
   } finally {

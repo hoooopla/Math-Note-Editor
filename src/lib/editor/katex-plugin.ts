@@ -1,7 +1,7 @@
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType, showTooltip, Tooltip } from "@codemirror/view";
 import { RangeSetBuilder, StateField, EditorState, Facet, StateEffect, Transaction } from "@codemirror/state";
 import katex from "katex";
-import { isTikzCdMath, renderTikzCd } from "./tikz-cd-renderer";
+import { isTikzMath, parseTikzMath, renderTikzDiagram } from "./tikz-cd-renderer";
 import { mathRenderDiagnostic, renderMathError } from "./math-render-error";
 import { recoveryCandidates, RecoveryRange } from "./math-recovery";
 import { maskMathExplanations, prepareExplainedMath } from "./math-tooltip-syntax";
@@ -428,10 +428,11 @@ function rememberBlockMathHeight(key: string, height: number) {
     }
 }
 
-function tikzCdImage(src: string, alt: string, onLoad?: () => void) {
+function tikzImage(src: string, source: string, preview = false, onLoad?: () => void) {
     const image = document.createElement('img');
-    image.alt = alt;
-    image.className = 'cm-tikzcd-image';
+    const picture = parseTikzMath(source)?.environment === 'tikzpicture';
+    image.alt = `${picture ? 'TikZ drawing' : 'Commutative diagram'}${preview ? ' preview' : ''}`;
+    image.className = `cm-tikzcd-image${picture ? ' cm-tikz-picture-image' : ''}`;
     image.addEventListener('load', () => {
         // TikZJax emits an SVG at TeX's small default point size. Match the
         // surrounding 18px display math while preserving its aspect ratio.
@@ -694,12 +695,12 @@ class MathWidget extends WidgetType {
             });
         }
 
-        if (this.isBlock && isTikzCdMath(this.text)) {
+        if (this.isBlock && isTikzMath(this.text)) {
             span.textContent = 'Rendering diagram…';
             span.classList.add('cm-tikzcd-loading');
-            void renderTikzCd(this.text, this.macros).then(src => {
+            void renderTikzDiagram(this.text, this.macros).then(src => {
                 if (!span.isConnected) return;
-                const image = tikzCdImage(src, 'Commutative diagram');
+                const image = tikzImage(src, this.text);
                 span.replaceChildren(image);
                 span.classList.remove('cm-tikzcd-loading');
             }).catch(error => {
@@ -728,14 +729,16 @@ class MathWidget extends WidgetType {
                         target.setAttribute('role', 'button');
                         target.tabIndex = 0;
                         target.setAttribute('aria-label', `Explain ${explanation.math}`);
+                        target.setAttribute('aria-haspopup', 'dialog');
+                        target.setAttribute('aria-expanded', 'false');
                     }
                     span.querySelector('.katex-html')?.setAttribute('aria-hidden', 'false');
                     span.querySelector('.katex-mathml')?.setAttribute('aria-hidden', 'true');
-                    const openExplanation = (target: HTMLElement) => {
+                    const openExplanation = (target: HTMLElement, keyboard = false) => {
                         const explanation = byId.get(target.dataset.mathTooltipId || '');
                         if (!explanation) return;
                         view.dom.dispatchEvent(new CustomEvent('math-explanation-open', {
-                            detail: { target, content: explanation.content, math: explanation.math }, bubbles: true
+                            detail: { target, content: explanation.content, math: explanation.math, keyboard }, bubbles: true
                         }));
                     };
                     let hoveredTarget: HTMLElement | null = null;
@@ -754,7 +757,11 @@ class MathWidget extends WidgetType {
                         if (!target) return;
                         event.preventDefault();
                         event.stopPropagation();
-                        openExplanation(target);
+                        // Assistive technology can activate a role=button with
+                        // a synthesized click rather than a keydown event.
+                        const keyboard = event instanceof MouseEvent && event.detail === 0 && !(typeof PointerEvent !== 'undefined' && event instanceof PointerEvent && event.pointerType);
+                        if (keyboard) target.focus({ preventScroll: true });
+                        openExplanation(target, keyboard);
                     });
                     span.addEventListener('keydown', (event: KeyboardEvent) => {
                         if (event.key !== 'Enter' && event.key !== ' ') return;
@@ -763,7 +770,7 @@ class MathWidget extends WidgetType {
                         if (!target) return;
                         event.preventDefault();
                         event.stopPropagation();
-                        openExplanation(target);
+                        openExplanation(target, true);
                     });
                 }
             } catch (error) {
@@ -850,14 +857,14 @@ function mathPreview(dom: HTMLElement, view: EditorView, displayMode: boolean, b
             const render = () => {
                 if (destroyed) return;
                 dom.classList.remove('cm-math-partial');
-                if (displayMode && isTikzCdMath(nextText)) {
+                if (displayMode && isTikzMath(nextText)) {
                     diagramAbort = new AbortController();
                     const signal = diagramAbort.signal;
                     dom.textContent = 'Rendering diagram…';
                     setRenderStatus("loading");
-                    void renderTikzCd(nextText, macros, signal).then(src => {
+                    void renderTikzDiagram(nextText, macros, signal).then(src => {
                         if (signal.aborted || destroyed || text !== nextText || macrosKey !== nextKey || !dom.isConnected) return;
-                        const image = tikzCdImage(src, 'Commutative diagram preview', () => {
+                        const image = tikzImage(src, nextText, true, () => {
                             if (!destroyed && dom.isConnected) view.requestMeasure();
                         });
                         dom.replaceChildren(image);
@@ -886,7 +893,7 @@ function mathPreview(dom: HTMLElement, view: EditorView, displayMode: boolean, b
                 }
             };
             if (immediate) render();
-            else timer = setTimeout(render, displayMode && isTikzCdMath(nextText) ? 550 : 70);
+            else timer = setTimeout(render, displayMode && isTikzMath(nextText) ? 550 : 70);
         },
         destroy() {
             destroyed = true;
@@ -1003,7 +1010,7 @@ function decorationSet(entries: DecorationEntry[]) {
 }
 
 function buildBlockMathDecorations(state: EditorState) {
-    const doc = state.doc.toString();
+    let doc: string | undefined;
     const macros = state.facet(livePreviewMacros);
     const isFocused = state.field(editorFocusField, false);
     const selection = state.selection.main;
@@ -1018,7 +1025,7 @@ function buildBlockMathDecorations(state: EditorState) {
                 to: range.to,
                 deco: Decoration.mark({ class: "cm-math-editing", inclusive: true })
             });
-            appendMathSyntaxDecorations(doc, range, decos);
+            appendMathSyntaxDecorations(doc ??= state.doc.toString(), range, decos);
             if (range.text && !findHit) decos.push({
                 from: range.to,
                 to: range.to,
@@ -1062,7 +1069,7 @@ export const blockMathDecorationField = StateField.define<DecorationSet>({
 
 function buildLiveDecorations(view: EditorView) {
     const state = view.state;
-    const doc = state.doc.toString();
+    let doc: string | undefined;
     const macros = state.facet(livePreviewMacros);
     const isFocused = state.field(editorFocusField, false);
     const ranges = state.field(parsedRangesField);
@@ -1104,7 +1111,7 @@ function buildLiveDecorations(view: EditorView) {
             decos.push({from: r.from, to: r.to, deco: Decoration.mark({ class: editClass, inclusive: true })});
 
             // 2. Syntax highlighting specifically for math zones
-            if (r.type === "inlineMath") appendMathSyntaxDecorations(doc, r, decos);
+            if (r.type === "inlineMath") appendMathSyntaxDecorations(doc ??= state.doc.toString(), r, decos);
 
         } else {
             if (r.type === "bold") {

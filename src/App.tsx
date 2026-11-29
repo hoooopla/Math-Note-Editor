@@ -5,30 +5,27 @@
 
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { EditorView } from "@codemirror/view";
-import { getOrderedBlocks, useStore } from "./store";
+import { getOrderedBlocks, hasPendingWorkspaceWrites, useStore } from "./store";
 import { preloadGoogleSignIn } from "./lib/google-drive-workspace";
 import { flushRecoveryWritesOnExit } from "./lib/draft-recovery";
 import { BlockContainer } from "./components/Block";
 import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
-import { Search, ScanText, Plus, X, Settings, FolderOpen, Command, FileText, Loader2, Network, FlaskConical, AlertTriangle, Boxes, Cloud, LogOut, ListTree, Undo2, Redo2, Trash2 } from "lucide-react";
+import { Search, ScanText, Plus, X, Settings, FolderOpen, Command, FileText, Loader2, Network, FlaskConical, AlertTriangle, Boxes, Cloud, LogOut, ListTree, Undo2, Redo2, Trash2, MoreHorizontal } from "lucide-react";
 import { ContentOutline } from "./components/ContentOutline";
-import { isIPhoneOrIPad } from "./lib/ios-device";
+import { useDialogFocus } from "./lib/use-dialog-focus";
+import { recoverableLazy } from './components/RecoverableLazy';
 import "./index.css";
 
 const enableGoogleDrive = import.meta.env.VITE_ENABLE_GOOGLE_DRIVE === 'true';
 type ExplanationTab = { id: string; math: string; content: string; parentLabel?: string; macros: Record<string, string> };
 
-const SettingsModal = React.lazy(() => import("./components/SettingsModal").then(module => ({ default: module.SettingsModal })));
-const ImageUploadModal = React.lazy(() => import("./components/ImageUploadModal").then(module => ({ default: module.ImageUploadModal })));
-const SearchModal = React.lazy(() => import("./components/SearchModal").then(module => ({ default: module.SearchModal })));
-const FindPanel = React.lazy(() => import("./components/FindPanel").then(module => ({ default: module.FindPanel })));
-const WorkspaceIssuesModal = React.lazy(() => import("./components/WorkspaceIssuesModal").then(module => ({ default: module.WorkspaceIssuesModal })));
-const GraphModal = React.lazy(() =>
-    import("./components/GraphModal").then(module => ({ default: module.GraphModal }))
-);
-const BlockMapModal = React.lazy(() =>
-    import("./components/BlockMapModal").then(module => ({ default: module.BlockMapModal }))
-);
+const SettingsModal = recoverableLazy('SettingsModal', () => import('./components/SettingsModal'), module => module.SettingsModal);
+const ImageUploadModal = recoverableLazy('ImageUploadModal', () => import('./components/ImageUploadModal'), module => module.ImageUploadModal);
+const SearchModal = recoverableLazy('SearchModal', () => import('./components/SearchModal'), module => module.SearchModal);
+const FindPanel = recoverableLazy('FindPanel', () => import('./components/FindPanel'), module => module.FindPanel);
+const WorkspaceIssuesModal = recoverableLazy('WorkspaceIssuesModal', () => import('./components/WorkspaceIssuesModal'), module => module.WorkspaceIssuesModal);
+const GraphModal = recoverableLazy('GraphModal', () => import('./components/GraphModal'), module => module.GraphModal);
+const BlockMapModal = recoverableLazy('BlockMapModal', () => import('./components/BlockMapModal'), module => module.BlockMapModal);
 
 const shortcutMatches = (event: KeyboardEvent, shortcut: string) => {
     const parts = shortcut.toLowerCase().split('+').map(part => part.trim()).filter(Boolean);
@@ -101,9 +98,8 @@ export default function App() {
     const editorDragRef = useRef<{ x: number; y: number; content: HTMLElement; moved: boolean } | null>(null);
     const lastFocusedEditorRef = useRef<EditorView | null>(null);
     const [imageInsertError, setImageInsertError] = useState('');
-    const isMobileIOS = isIPhoneOrIPad();
-    const confirmationButtonRef = useRef<HTMLButtonElement>(null);
-    const cancelConfirmationButtonRef = useRef<HTMLButtonElement>(null);
+    const toolbarMoreRef = useRef<HTMLDetailsElement>(null);
+    const toolbarMoreButtonRef = useRef<HTMLElement>(null);
     const confirmationDialogRef = useRef<HTMLDivElement>(null);
     const recoveryDialogRef = useRef<HTMLDivElement>(null);
     const [showRecovery, setShowRecovery] = useState(false);
@@ -119,38 +115,11 @@ export default function App() {
 
     const confirmationOpen = !!(historyRequest || actionRequest);
     const recoveryVisible = showRecovery && recoveredDrafts.length > 0 && !confirmationOpen;
-    useEffect(() => {
-        const dialog = confirmationOpen ? confirmationDialogRef.current : recoveryVisible ? recoveryDialogRef.current : null;
-        if (!dialog) return;
-        const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        const first = confirmationOpen
-            ? (actionRequest?.destructive ? cancelConfirmationButtonRef.current : confirmationButtonRef.current)
-            : dialog.querySelector<HTMLElement>('button');
-        first?.focus();
-        const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === 'Escape' && recoveryVisible) {
-                event.preventDefault();
-                event.stopPropagation();
-                setShowRecovery(false);
-                return;
-            }
-            if (event.key !== 'Tab') return;
-            const focusable: HTMLElement[] = Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
-            if (!focusable.length) { event.preventDefault(); dialog.focus(); return; }
-            const firstItem = focusable[0];
-            const lastItem = focusable[focusable.length - 1];
-            if (event.shiftKey && (document.activeElement === firstItem || !dialog.contains(document.activeElement))) {
-                event.preventDefault(); lastItem.focus();
-            } else if (!event.shiftKey && (document.activeElement === lastItem || !dialog.contains(document.activeElement))) {
-                event.preventDefault(); firstItem.focus();
-            }
-        };
-        dialog.addEventListener('keydown', onKeyDown);
-        return () => {
-            dialog.removeEventListener('keydown', onKeyDown);
-            if (previouslyFocused?.isConnected) previouslyFocused.focus();
-        };
-    }, [confirmationOpen, recoveryVisible, actionRequest?.destructive]);
+    useDialogFocus(confirmationDialogRef, confirmationOpen, () => {
+        if (useStore.getState().historyRequest) useStore.getState().cancelHistoryRequest();
+        else useStore.getState().cancelWorkspaceAction();
+    }, actionRequest?.destructive ? '[data-confirm-cancel]' : '[data-confirm-submit]');
+    useDialogFocus(recoveryDialogRef, recoveryVisible, () => setShowRecovery(false));
 
     useLayoutEffect(() => {
         const onHistoryKeyDown = (event: KeyboardEvent) => {
@@ -223,8 +192,8 @@ export default function App() {
             assertInsertable,
             onInsert: text => {
                 assertInsertable();
-                view.dispatch({ changes: { from: selection.from, to: selection.to, insert: text }, selection: { anchor: selection.from + text.length } });
-                view.focus();
+                view.dispatch({ changes: { from: selection.from, to: selection.to, insert: text }, selection: { anchor: selection.from + text.length }, userEvent: 'input' });
+                // Let the image picker restore focus after its modal closes.
             }
         });
     };
@@ -245,8 +214,43 @@ export default function App() {
         isBlockMapOpen, isWorkspaceIssuesOpen, settings.insertImageShortcut]);
     const closeSettings = React.useCallback(() => {
         setIsMacroModalOpen(false);
-        window.requestAnimationFrame(() => settingsButtonRef.current?.focus());
+        window.requestAnimationFrame(() => {
+            const settingsButton = settingsButtonRef.current;
+            if (settingsButton?.getClientRects().length) settingsButton.focus();
+            else toolbarMoreButtonRef.current?.focus();
+        });
     }, []);
+    const closeToolbarMore = () => {
+        if (toolbarMoreRef.current) toolbarMoreRef.current.open = false;
+        toolbarMoreButtonRef.current?.focus();
+    };
+
+    useEffect(() => {
+        const closeOnOutside = (event: PointerEvent) => {
+            if (toolbarMoreRef.current?.open && !toolbarMoreRef.current.contains(event.target as Node)) {
+                toolbarMoreRef.current.open = false;
+            }
+        };
+        const closeOnEscape = (event: KeyboardEvent) => {
+            if (event.key === 'Escape' && toolbarMoreRef.current?.open) {
+                event.preventDefault();
+                toolbarMoreRef.current.open = false;
+                toolbarMoreButtonRef.current?.focus();
+            }
+        };
+        document.addEventListener('pointerdown', closeOnOutside);
+        document.addEventListener('keydown', closeOnEscape);
+        return () => {
+            document.removeEventListener('pointerdown', closeOnOutside);
+            document.removeEventListener('keydown', closeOnEscape);
+        };
+    }, []);
+
+    useEffect(() => {
+        if (isMacroModalOpen || isSearchModalOpen || isFindOpen || isGraphModalOpen || isBlockMapOpen || isWorkspaceIssuesOpen) {
+            if (toolbarMoreRef.current) toolbarMoreRef.current.open = false;
+        }
+    }, [isMacroModalOpen, isSearchModalOpen, isFindOpen, isGraphModalOpen, isBlockMapOpen, isWorkspaceIssuesOpen]);
     
     // Drag state for tabs
     const [draggedTab, setDraggedTab] = useState<string | null>(null);
@@ -265,6 +269,10 @@ export default function App() {
         window.addEventListener('math-explanation-open-tab', open);
         return () => window.removeEventListener('math-explanation-open-tab', open);
     }, []);
+
+    useLayoutEffect(() => {
+        if (activeExplanationId) document.getElementById(`explanation-tab-panel-${activeExplanationId}`)?.focus({ preventScroll: true });
+    }, [activeExplanationId]);
 
     useEffect(() => { setActiveExplanationId(null); }, [activeTab]);
     useEffect(() => { window.dispatchEvent(new Event('math-explanation-dismiss')); }, [activeTab, activeExplanationId]);
@@ -328,19 +336,33 @@ export default function App() {
     }, []);
 
     useEffect(() => {
-        return window.mathNotesDesktop?.onPrepareWorkspaceChange(() => useStore.getState().flushPendingSaves());
+        return window.mathNotesDesktop?.onPrepareWorkspaceChange(() => {
+            const store = useStore.getState();
+            if (store.historyState.busy) throw new Error('Wait for undo or redo to finish before leaving this workspace.');
+            return store.flushPendingSaves();
+        });
     }, []);
 
     useEffect(() => {
         const handlePageHide = () => { flushRecoveryWritesOnExit(); void flushPendingSaves(); };
+        const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+            if (window.mathNotesDesktop && hasPendingWorkspaceWrites()) {
+                // Electron cancels this attempt, flushes through the still-live
+                // authenticated frame, and resumes the navigation after saving.
+                event.preventDefault();
+                event.returnValue = '';
+            }
+        };
         const handleVisibilityChange = () => {
             if (document.visibilityState === 'hidden') { flushRecoveryWritesOnExit(); void flushPendingSaves(); }
         };
 
         window.addEventListener('pagehide', handlePageHide);
+        window.addEventListener('beforeunload', handleBeforeUnload);
         document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
             window.removeEventListener('pagehide', handlePageHide);
+            window.removeEventListener('beforeunload', handleBeforeUnload);
             document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
     }, [flushPendingSaves]);
@@ -477,7 +499,7 @@ export default function App() {
         }
     };
 
-    const handleDragStart = (e: React.DragEvent, id: string) => {
+    const handleDragStart = (e: React.DragEvent<HTMLElement>, id: string) => {
         setDraggedTab(id);
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', id); // needed for Firefox
@@ -489,12 +511,12 @@ export default function App() {
         }, 0);
     };
 
-    const handleDragOver = (e: React.DragEvent) => {
+    const handleDragOver = (e: React.DragEvent<HTMLElement>) => {
         e.preventDefault(); // Necessary to allow dropping
         e.dataTransfer.dropEffect = 'move';
     };
 
-    const handleDrop = (e: React.DragEvent, targetId: string) => {
+    const handleDrop = (e: React.DragEvent<HTMLElement>, targetId: string) => {
         e.preventDefault();
         e.currentTarget.style.opacity = '1';
         
@@ -514,7 +536,7 @@ export default function App() {
         setDraggedTab(null);
     };
 
-    const handleDragEnd = (e: React.DragEvent) => {
+    const handleDragEnd = (e: React.DragEvent<HTMLElement>) => {
         e.currentTarget.style.opacity = '1';
         setDraggedTab(null);
     };
@@ -534,9 +556,9 @@ export default function App() {
                 "--math-block-padding-y": `${settings.mathBlockPaddingY ?? 4}px`
             } as React.CSSProperties}
         >
-            <div className={`flex h-12 w-full min-w-0 bg-surface border-b border-outline items-center justify-between px-4 shrink-0 ${isMobileIOS ? 'mobile-toolbar gap-4' : ''}`} data-testid="app-toolbar">
-                <div className={`flex items-center gap-4 ${isMobileIOS ? 'shrink-0' : ''}`}>
-                    <h1 className="text-[16px] font-bold tracking-tight text-primary flex items-center gap-2 whitespace-nowrap">
+            <div className="flex h-12 w-full min-w-0 shrink-0 items-center justify-between gap-2 border-b border-outline bg-surface px-2 sm:px-4" data-testid="app-toolbar">
+                <div className="flex min-w-0 items-center gap-4">
+                    <h1 className="flex min-w-0 items-center gap-2 whitespace-nowrap text-[16px] font-bold tracking-tight text-primary" aria-label="Math Note Editor">
                         <Command className="text-accent" size={20} />
                         {isTestMode && (
                             <span
@@ -552,11 +574,11 @@ export default function App() {
                                 DESKTOP
                             </span>
                         )}
-                        Math Note Editor
+                        <span className="hidden md:inline">Math Note Editor</span>
                     </h1>
                 </div>
 
-                <div className={`flex items-center gap-2 ${isMobileIOS ? 'shrink-0' : ''}`}>
+                <div className="flex shrink-0 items-center gap-1 sm:gap-2">
                     <button
                         onClick={() => setIsSearchModalOpen(true)}
                         className="p-1.5 hover:bg-accent/20 rounded text-secondary hover:text-accent transition-colors"
@@ -580,7 +602,7 @@ export default function App() {
                         <Redo2 size={18} />
                     </button>
                     {backendMode === 'google' && (
-                        <div className="mr-2 flex items-center gap-1 rounded-lg border border-outline bg-base px-2 py-1 text-xs text-secondary" title="The connected Google Drive folder">
+                        <div className="mr-2 hidden items-center gap-1 rounded-lg border border-outline bg-base px-2 py-1 text-xs text-secondary md:flex" title="The connected Google Drive folder">
                             <Cloud size={14} className="text-accent" />
                             <span className="max-w-40 truncate">{googleFolderName || 'Google Drive'}</span>
                             <button onClick={() => void disconnectGoogleDrive()} className="ml-1 rounded p-1 hover:bg-outline hover:text-primary" aria-label="Disconnect Google Drive" title="Disconnect Google Drive">
@@ -592,7 +614,7 @@ export default function App() {
                         <button
                             onClick={() => void connectGoogleDrive()}
                             disabled={isLoadingFiles || !googleSignInReady}
-                            className="p-1.5 hover:bg-accent/20 rounded text-secondary hover:text-accent transition-colors disabled:opacity-50"
+                            className="hidden rounded p-1.5 text-secondary transition-colors hover:bg-accent/20 hover:text-accent disabled:opacity-50 md:inline-flex"
                             title="Sign in to Google and choose a Drive folder. This app needs Drive access to edit files in the chosen folder."
                             aria-label="Google Drive"
                         >
@@ -600,7 +622,7 @@ export default function App() {
                         </button>
                     )}
 {backendMode === "none" && (
-                        <div className="flex items-center gap-2">
+                        <div className="hidden items-center gap-2 md:flex">
                             <button 
                                 onClick={() => connectLocalFS()}
                                 disabled={isLoadingFiles}
@@ -625,7 +647,7 @@ export default function App() {
                         <button
                             onClick={() => fileInputRef.current?.click()}
                             disabled={isLoadingFiles}
-                            className="p-1.5 hover:bg-accent/20 rounded text-secondary hover:text-accent transition-colors disabled:opacity-50"
+                            className="hidden rounded p-1.5 text-secondary transition-colors hover:bg-accent/20 hover:text-accent disabled:opacity-50 md:inline-flex"
                             title="View a local folder without changing its files"
                             aria-label="Read-Only Viewer"
                         >
@@ -633,13 +655,13 @@ export default function App() {
                         </button>
                     </>}
                     <button type="button" onClick={() => setIsFindOpen(true)}
-                        className="p-1.5 hover:bg-accent/20 rounded text-secondary hover:text-accent transition-colors"
+                        className="hidden rounded p-1.5 text-secondary transition-colors hover:bg-accent/20 hover:text-accent md:inline-flex"
                         title="Find in content (Cmd/Ctrl+F)" aria-label="Find in content">
                         <ScanText size={18} />
                     </button>
                     <button 
                         onClick={() => setIsGraphModalOpen(true)}
-                        className="p-1.5 hover:bg-accent/20 rounded text-secondary hover:text-accent transition-colors"
+                        className="hidden rounded p-1.5 text-secondary transition-colors hover:bg-accent/20 hover:text-accent md:inline-flex"
                         title="Graph View"
                         aria-label="Open graph view"
                     >
@@ -647,17 +669,17 @@ export default function App() {
                     </button>
                     <button
                         onClick={() => setIsBlockMapOpen(true)}
-                        className="p-1.5 hover:bg-accent/20 rounded text-secondary hover:text-accent transition-colors"
+                        className="hidden rounded p-1.5 text-secondary transition-colors hover:bg-accent/20 hover:text-accent md:inline-flex"
                         title="Blocks View"
                         aria-label="Open blocks view"
                     >
                         <Boxes size={18} />
                     </button>
-                    <div className="w-px h-6 bg-outline mx-1"></div>
+                    <div className="mx-1 hidden h-6 w-px bg-outline md:block"></div>
                     <button 
                         ref={settingsButtonRef}
                         onClick={() => setIsMacroModalOpen(true)}
-                        className="p-1.5 hover:bg-accent/20 rounded text-secondary hover:text-accent transition-colors"
+                        className="hidden rounded p-1.5 text-secondary transition-colors hover:bg-accent/20 hover:text-accent md:inline-flex"
                         title="Settings"
                         aria-label="Open settings"
                     >
@@ -676,6 +698,27 @@ export default function App() {
                             <Plus size={18} />
                         </button>
                     )}
+                    <details ref={toolbarMoreRef} className="relative md:hidden">
+                        <summary
+                            ref={toolbarMoreButtonRef}
+                            role="button"
+                            aria-label="More tools"
+                            title="More tools"
+                            className="flex cursor-pointer list-none items-center rounded p-1.5 text-secondary transition-colors hover:bg-accent/20 hover:text-accent [&::-webkit-details-marker]:hidden"
+                        >
+                            <MoreHorizontal size={18} aria-hidden="true" />
+                        </summary>
+                        <div className="absolute right-0 top-full z-50 mt-2 max-h-[calc(100dvh-4rem)] w-56 overflow-y-auto rounded-lg border border-outline bg-surface p-1 text-sm text-primary shadow-xl shadow-black/40" aria-label="More tools">
+                            <button type="button" className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base" onClick={() => { closeToolbarMore(); setIsFindOpen(true); }}><ScanText size={16} />Find in content</button>
+                            <button type="button" className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base" onClick={() => { closeToolbarMore(); setIsGraphModalOpen(true); }}><Network size={16} />Graph View</button>
+                            <button type="button" className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base" onClick={() => { closeToolbarMore(); setIsBlockMapOpen(true); }}><Boxes size={16} />Blocks View</button>
+                            <button type="button" className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base" onClick={() => { closeToolbarMore(); setIsMacroModalOpen(true); }}><Settings size={16} />Settings</button>
+                            {!isDesktop && <button type="button" disabled={isLoadingFiles} className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base disabled:opacity-50" onClick={() => { closeToolbarMore(); fileInputRef.current?.click(); }}><FileText size={16} />Read-Only Viewer</button>}
+                            {backendMode === "none" && <button type="button" disabled={isLoadingFiles} className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base disabled:opacity-50" onClick={() => { closeToolbarMore(); void connectLocalFS(); }}><FolderOpen size={16} />Open Local Folder</button>}
+                            {enableGoogleDrive && backendMode !== 'google' && backendMode !== 'viewer' && <button type="button" disabled={isLoadingFiles || !googleSignInReady} className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base disabled:opacity-50" onClick={() => { closeToolbarMore(); void connectGoogleDrive(); }}><Cloud size={16} />Google Drive</button>}
+                            {backendMode === 'google' && <button type="button" className="flex w-full items-center gap-2 rounded px-3 py-2 text-left hover:bg-base" title={`Connected to ${googleFolderName || 'Google Drive'}`} onClick={() => { closeToolbarMore(); void disconnectGoogleDrive(); }}><LogOut size={16} />Disconnect Google Drive</button>}
+                        </div>
+                    </details>
                 </div>
             </div>
 
@@ -692,6 +735,10 @@ export default function App() {
                                     void loadSettings(true);
                                 } else if (backendMode === 'google') {
                                     void connectGoogleDrive();
+                                } else if (backendMode === 'local') {
+                                    void useStore.getState().flushPendingSaves().catch(error => {
+                                        useStore.setState({ persistenceError: error instanceof Error ? error.message : String(error) });
+                                    });
                                 } else {
                                     clearPersistenceError();
                                     void initBackend();
@@ -700,7 +747,7 @@ export default function App() {
                             className="rounded px-2 py-1 font-medium hover:bg-red-500/20"
                         >
                             {backendMode === 'google' && /(?:settings\.json|preferences).*?(?:changed in Google Drive|created elsewhere)/i.test(persistenceError)
-                                ? 'Reload preferences' : backendMode === 'google' ? 'Reconnect Drive' : 'Reconnect'}
+                                ? 'Reload preferences' : backendMode === 'google' ? 'Reconnect Drive' : backendMode === 'local' ? 'Retry save' : 'Reconnect'}
                         </button>
                         <button onClick={clearPersistenceError} className="rounded p-1 hover:bg-red-500/20" aria-label="Dismiss save error">
                             <X size={16} />
@@ -802,8 +849,23 @@ export default function App() {
                 </div>
 
                 <div ref={outlineAreaRef} className={`outline-content-area relative flex-1 min-h-0 bg-base ${isOutlineOpen && activeTab && !activeExplanationId ? outlineAreaWidth >= 1408 ? 'outline-free' : outlineAreaWidth >= (settings.outlineDockWidth ?? 800) ? 'outline-docked' : '' : ''}`}>
-                    {activeTab && !activeExplanationId && <div key={activeTab} className={`absolute inset-y-0 left-0 z-40 shadow-xl ${isOutlineOpen ? '' : 'hidden'}`}><ContentOutline rootId={activeTab} onClose={() => setIsOutlineOpen(false)}/></div>}
-                    {activeTab && !activeExplanationId && !isOutlineOpen && <button type="button" onClick={() => setIsOutlineOpen(true)}
+                    {activeTab && !activeExplanationId && <div key={activeTab} className={`absolute inset-y-0 left-0 z-40 shadow-xl ${isOutlineOpen ? '' : 'hidden'}`}><ContentOutline rootId={activeTab} isOpen={isOutlineOpen} onClose={() => {
+                        const previous = document.activeElement;
+                        setIsOutlineOpen(false);
+                        requestAnimationFrame(() => {
+                            if (document.activeElement !== document.body && document.activeElement !== previous) return;
+                            outlineAreaRef.current?.querySelector<HTMLButtonElement>('[aria-label="Open content outline"]')?.focus({ preventScroll: true });
+                        });
+                    }}/></div>}
+                    {activeTab && !activeExplanationId && !isOutlineOpen && <button type="button" onClick={event => {
+                        const keyboard = event.detail === 0;
+                        const trigger = event.currentTarget;
+                        setIsOutlineOpen(true);
+                        if (keyboard) requestAnimationFrame(() => {
+                            if (document.activeElement !== document.body && document.activeElement !== trigger) return;
+                            outlineAreaRef.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"], [role="tree"][tabindex="0"]')?.focus({ preventScroll: true });
+                        });
+                    }}
                         aria-label="Open content outline" title="Open content outline" className="absolute left-3 top-3 z-50 rounded-lg border border-outline bg-surface p-2 text-secondary shadow-lg transition-colors hover:bg-[#263247] hover:text-accent">
                         <ListTree size={18}/>
                     </button>}
@@ -852,7 +914,7 @@ export default function App() {
                         </div>
                     ))}
                     {explanationTabs.map(tab => <div key={tab.id} id={`explanation-tab-panel-${tab.id}`}
-                        role="tabpanel" aria-hidden={activeExplanationId !== tab.id}
+                        role="tabpanel" tabIndex={-1} aria-label={`Explanation for ${tab.math}`} aria-hidden={activeExplanationId !== tab.id}
                         className={`absolute inset-0 overflow-y-auto p-4 md:p-8 bg-base ${activeExplanationId === tab.id ? 'visible pointer-events-auto' : 'invisible pointer-events-none'}`}>
                         <div className="max-w-3xl mx-auto rounded-xl border border-outline bg-surface p-5">
                             <div className="mb-4 text-sm text-secondary">Explanation for <span className="font-mono text-primary">{tab.math}</span></div>
@@ -921,18 +983,18 @@ export default function App() {
                     )}
                 </div>
             </div>
-            {isWorkspaceIssuesOpen && workspaceIssues.length > 0 && <React.Suspense fallback={<ModalLoading label="Loading workspace issues"/>}><WorkspaceIssuesModal onClose={() => setIsWorkspaceIssuesOpen(false)}/></React.Suspense>}
+            {isWorkspaceIssuesOpen && workspaceIssues.length > 0 && <React.Suspense fallback={<ModalLoading label="Loading workspace issues"/>}><WorkspaceIssuesModal recoveryLabel="workspace issues" onRecoveryClose={() => setIsWorkspaceIssuesOpen(false)} onClose={() => setIsWorkspaceIssuesOpen(false)}/></React.Suspense>}
             </div>
             
-            {isSearchModalOpen && <React.Suspense fallback={<ModalLoading label="Loading search"/>}><SearchModal isOpen onClose={() => setIsSearchModalOpen(false)} /></React.Suspense>}
-            {isFindOpen && <React.Suspense fallback={null}><FindPanel onClose={() => setIsFindOpen(false)} /></React.Suspense>}
+            {isSearchModalOpen && <React.Suspense fallback={<ModalLoading label="Loading search"/>}><SearchModal recoveryLabel="search" onRecoveryClose={() => setIsSearchModalOpen(false)} isOpen onClose={() => setIsSearchModalOpen(false)} /></React.Suspense>}
+            {isFindOpen && <React.Suspense fallback={null}><FindPanel recoveryLabel="content search" onRecoveryClose={() => setIsFindOpen(false)} onClose={() => setIsFindOpen(false)} /></React.Suspense>}
             {isGraphModalOpen && (
                 <React.Suspense fallback={
                     <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center" role="status" aria-label="Loading graph view">
                         <Loader2 size={32} className="animate-spin text-accent" aria-hidden="true" />
                     </div>
                 }>
-                    <GraphModal isOpen onClose={() => setIsGraphModalOpen(false)} />
+                    <GraphModal recoveryLabel="graph view" onRecoveryClose={() => setIsGraphModalOpen(false)} isOpen onClose={() => setIsGraphModalOpen(false)} />
                 </React.Suspense>
             )}
             {isBlockMapOpen && (
@@ -941,11 +1003,11 @@ export default function App() {
                         <Loader2 size={32} className="animate-spin text-accent" aria-hidden="true" />
                     </div>
                 }>
-                    <BlockMapModal isOpen onClose={() => setIsBlockMapOpen(false)} />
+                    <BlockMapModal recoveryLabel="blocks view" onRecoveryClose={() => setIsBlockMapOpen(false)} isOpen onClose={() => setIsBlockMapOpen(false)} />
                 </React.Suspense>
             )}
-            {isMacroModalOpen && <React.Suspense fallback={<ModalLoading label="Loading settings"/>}><SettingsModal isOpen onClose={closeSettings} /></React.Suspense>}
-            {imageUploadParams && <React.Suspense fallback={<ModalLoading label="Loading image upload"/>}><ImageUploadModal /></React.Suspense>}
+            {isMacroModalOpen && <React.Suspense fallback={<ModalLoading label="Loading settings"/>}><SettingsModal recoveryLabel="settings" onRecoveryClose={closeSettings} isOpen onClose={closeSettings} /></React.Suspense>}
+            {imageUploadParams && <React.Suspense fallback={<ModalLoading label="Loading image upload"/>}><ImageUploadModal recoveryLabel="image upload" onRecoveryClose={() => setImageUploadParams(null)} /></React.Suspense>}
             {(historyRequest || actionRequest) && (
                 <div className="fixed inset-0 z-[400] flex items-center justify-center bg-black/60 p-4"
                     onMouseDown={event => { if (event.target === event.currentTarget) {
@@ -1001,11 +1063,11 @@ export default function App() {
                             </div>}
                         </div>}
                         <div className="mt-5 flex justify-end gap-2">
-                            <button ref={cancelConfirmationButtonRef} type="button" className="rounded-lg px-3 py-1.5 text-sm text-secondary hover:bg-outline"
+                            <button data-confirm-cancel type="button" className="rounded-lg px-3 py-1.5 text-sm text-secondary hover:bg-outline"
                                 onClick={() => { if (historyRequest) useStore.getState().cancelHistoryRequest(); else useStore.getState().cancelWorkspaceAction(); }}>
                                 Cancel
                             </button>
-                            <button ref={confirmationButtonRef} type="button" disabled={historyState.busy}
+                            <button data-confirm-submit type="button" disabled={historyState.busy}
                                 className={`rounded-lg px-3 py-1.5 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-50 ${actionRequest?.destructive ? 'bg-red-600' : 'bg-accent'}`}
                                 onClick={() => { if (historyRequest) void useStore.getState().confirmHistoryRequest(); else void useStore.getState().confirmWorkspaceAction(); }}>
                                 {historyRequest ? (historyRequest.direction === 'undo' ? 'Undo' : 'Redo') : actionRequest!.label}
@@ -1026,11 +1088,11 @@ export default function App() {
                         <div className="mt-4 space-y-3">
                             {recoveredDrafts.map(draft => {
                                 const current = blocksById[draft.id];
-                                const canRestore = !!current && !!draft.baseRevision && current.revision === draft.baseRevision;
+                                const canRestore = !draft.legacyUnverified && !!current && !!draft.baseRevision && current.revision === draft.baseRevision;
                                 return <section key={draft.id} className="rounded-lg border border-outline bg-base/60 p-3">
                                     <div className="font-semibold text-primary">{draft.title || 'Untitled note'}</div>
                                     <div className="mt-0.5 break-all font-mono text-xs text-secondary">{draft.label}</div>
-                                    <p className="mt-2 text-xs text-secondary">{canRestore ? 'The saved note is unchanged since this draft.' : 'The saved note has changed, is missing, or cannot be verified. Keep both versions by making a new note.'}</p>
+                                    <p className="mt-2 text-xs text-secondary">{draft.legacyUnverified ? 'This draft came from an older folder connection. Its folder cannot be verified; save it as a new note to preserve both versions.' : canRestore ? 'The saved note is unchanged since this draft.' : 'The saved note has changed, is missing, or cannot be verified. Keep both versions by making a new note.'}</p>
                                     {draft.content && <p className="mt-2 max-h-20 overflow-hidden whitespace-pre-wrap break-words rounded bg-surface px-2 py-1 text-xs text-secondary">{draft.content.slice(0, 240)}</p>}
                                     <div className="mt-3 flex flex-wrap justify-end gap-2">
                                         <button type="button" className="rounded px-2 py-1 text-xs text-secondary hover:bg-outline" onClick={() => void useStore.getState().discardRecoveryDraft(draft.id)}>Discard draft</button>

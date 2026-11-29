@@ -5,7 +5,7 @@ import { setFindHighlight } from '../lib/editor/find-highlight';
 import { SearchQuery, setSearchQuery } from '@codemirror/search';
 import { ChevronDown, ChevronUp, X } from 'lucide-react';
 import katex from 'katex';
-import { cachedBody, findTextMatches, matchExcerpt, readIndexedBody, resetContentFindCache, type TextMatch } from '../lib/content-find';
+import { cachedBody, findTextMatches, matchExcerpt, readIndexedBody, resetContentFindCache, scanAllNoteSources, type CompactSourceMatch, type TextMatch } from '../lib/content-find';
 import { parseMathExplanations } from '../lib/editor/math-tooltip-syntax';
 import { parseRanges, parsedRangesField } from '../lib/editor/katex-plugin';
 import { parsedLinksField } from '../lib/editor/embedded-block-plugin';
@@ -15,8 +15,7 @@ import { effectiveMathMacros } from '../lib/math-render-settings';
 
 type Scope = 'visible' | 'tabs' | 'all';
 type EmbedStep = { from: number; to: number; blockId: string };
-type Result = { key: string; tabId?: string; embedPath?: EmbedStep[]; blockId: string | null; title: string; label: string; kind: 'content' | 'title' | 'label' | 'math' | 'visibleTitle'; content: string; match: TextMatch; view?: EditorView; occurrenceKey?: string; target?: HTMLElement; sourceRange?: TextMatch; displayContent?: string; displayMatch?: TextMatch };
-type CachedNoteMatches = { content: string | undefined; title: string; label: string; results: Result[] };
+type Result = { key: string; tabId?: string; embedPath?: EmbedStep[]; blockId: string | null; title: string; label: string; kind: 'content' | 'title' | 'label' | 'math' | 'visibleTitle'; content: string; match: TextMatch; view?: EditorView; occurrenceKey?: string; target?: HTMLElement; sourceRange?: TextMatch; displayContent?: string; displayMatch?: TextMatch; excerpt?: ReturnType<typeof matchExcerpt> };
 
 function visibleSource(content: string, links: ReadonlyArray<{ from: number; to: number }>) {
     const chars = content.split('');
@@ -66,8 +65,8 @@ function compareDocumentPosition(a: Result, b: Result): number {
     return first.length - second.length || a.key.localeCompare(b.key);
 }
 
-function ResultExcerpt({ content, match }: { content: string; match: TextMatch }) {
-    const excerpt = matchExcerpt(content, match);
+function ResultExcerpt({ content, match, excerpt: stored }: { content: string; match: TextMatch; excerpt?: ReturnType<typeof matchExcerpt> }) {
+    const excerpt = stored ?? matchExcerpt(content, match);
     return <>{excerpt.before}<mark className="rounded bg-accent/45 px-0.5 font-semibold text-primary">{excerpt.matched}</mark>{excerpt.after}</>;
 }
 
@@ -108,7 +107,8 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
     const inputRef = useRef<HTMLInputElement>(null);
     const resultListRef = useRef<HTMLDivElement>(null);
     const pendingEnterRef = useRef<'next' | 'previous' | null>(null);
-    const allMatchesCacheRef = useRef<{ query: string; caseSensitive: boolean; wholeWord: boolean; notes: Map<string, CachedNoteMatches> } | null>(null);
+    const [allSearch, setAllSearch] = useState<{ key: string; results: CompactSourceMatch[] }>({ key: '', results: [] });
+    const allBodiesRef = useRef<{ version: number; bodies: Map<string, string> }>({ version: 0, bodies: new Map() });
     const selectedViewRef = useRef<EditorView | null>(null);
     const selectedRangeRef = useRef<TextMatch | null>(null);
     const selectedElementRef = useRef<HTMLElement | null>(null);
@@ -119,11 +119,25 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
     const activeTab = useStore(state => state.activeTab);
     const openTabs = useStore(state => state.openTabs);
     const workspaceRevision = useStore(state => state.workspaceRevision);
+    const blocksRevision = useStore(state => state.blocksRevision);
     const blocksRef = useRef(blocks);
     blocksRef.current = blocks;
     const liveViews = useMemo(() => scope === 'visible' ? visibleEditors() : [], [scope, visibleRevision, activeTab, blocks]);
     const effectiveQuery = scope === 'visible' ? query : indexedQuery;
     const queryIsSettling = query !== effectiveQuery;
+    const allBodyVersion = useMemo(() => {
+        const previous = allBodiesRef.current;
+        const bodies = new Map<string, string>();
+        let changed = false;
+        for (const [id, block] of Object.entries(blocks)) {
+            if (block.content === undefined) continue;
+            bodies.set(id, block.content);
+            if (previous.bodies.has(id) && previous.bodies.get(id) !== block.content) changed = true;
+        }
+        allBodiesRef.current = { version: previous.version + (changed ? 1 : 0), bodies };
+        return allBodiesRef.current.version;
+    }, [blocks]);
+    const allSearchKey = JSON.stringify([workspaceRevision, blocksRevision, allBodyVersion, indexedQuery, caseSensitive, wholeWord]);
 
     useEffect(() => {
         if (scope === 'visible') { setIndexedQuery(query); return; }
@@ -132,7 +146,6 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
     }, [query, scope]);
 
     const loadIds = useMemo(() => {
-        if (scope === 'all') return blockOrder;
         return scope === 'tabs' ? openTabs : [];
     }, [scope, blockOrder, openTabs]);
     const tabBlocks = scope === 'tabs' ? blocks : null;
@@ -157,6 +170,7 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
 
     useEffect(() => { inputRef.current?.focus(); }, []);
     useEffect(() => () => {
+        navigationEpochRef.current++;
         clearSelectedHighlight();
     }, []);
     useEffect(() => { setScope('visible'); setSelectedKey(null); }, [workspaceRevision]);
@@ -174,6 +188,7 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
     useEffect(() => {
         resetContentFindCache(workspaceRevision);
         setUnreadableCount(0);
+        if (scope === 'all') return;
         if (!indexedQuery || scope === 'visible') { setProgress(null); return; }
         const indexedBlocks = blocksRef.current;
         let cancelled = false;
@@ -215,9 +230,49 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
         };
         void Promise.all(Array.from({ length: Math.min(4, missing.length) }, worker)).then(() => { if (!cancelled) setProgress(null); });
         return () => { cancelled = true; };
-    }, [scope, indexedQuery !== '', loadIds, tabBlocks, workspaceRevision]);
+    }, [scope, indexedQuery !== '', loadIds, tabBlocks, workspaceRevision, blocksRevision]);
 
-    const results = useMemo(() => {
+    useEffect(() => {
+        if (scope !== 'all') {
+            setAllSearch({ key: '', results: [] });
+            return;
+        }
+        if (!indexedQuery) {
+            setAllSearch({ key: allSearchKey, results: [] });
+            setProgress(null);
+            return;
+        }
+        resetContentFindCache(workspaceRevision);
+        const state = useStore.getState();
+        const notes = state.blockOrder.flatMap(id => {
+            const block = state.blocksById[id];
+            return block ? [{ id, title: block.title, label: block.label }] : [];
+        });
+        let cancelled = false;
+        setUnreadableCount(0);
+        setProgress(notes.length ? { done: 0, total: notes.length } : null);
+        void scanAllNoteSources({
+            notes, query: indexedQuery, caseSensitive, wholeWord,
+            cancelled: () => cancelled,
+            loadBody: async id => {
+                for (let attempt = 0; attempt < 2 && !cancelled; attempt++) {
+                    const content = useStore.getState().blocksById[id]?.content ?? cachedBody(id)
+                        ?? await readIndexedBody(id, workspaceRevision, false, () => cancelled);
+                    if (content !== null) return content;
+                }
+                return null;
+            },
+            publish: (results, done, unreadable, finished) => {
+                if (cancelled) return;
+                setAllSearch({ key: allSearchKey, results });
+                setUnreadableCount(unreadable);
+                setProgress(finished ? null : { done, total: notes.length });
+            }
+        });
+        return () => { cancelled = true; };
+    }, [scope, allSearchKey, indexedQuery, caseSensitive, wholeWord, workspaceRevision]);
+
+    const results = useMemo<Result[]>(() => {
         if (!effectiveQuery || queryIsSettling) return [] as Result[];
         if (scope === 'tabs') {
             const found: Result[] = [];
@@ -297,42 +352,9 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
                 found.push({ key: `rendered:${index}:${range.from}`, tabId, blockId, title, label, kind: 'math', content, match: { from: range.from, to: range.to }, view, occurrenceKey, target: widget, displayContent: renderedText, displayMatch });
             }
             return found;
-        }).sort((a, b) => (scope === 'tabs' ? openTabs.indexOf(a.tabId || '') - openTabs.indexOf(b.tabId || '') : 0) || compareDocumentPosition(a, b));
-        let cache = allMatchesCacheRef.current;
-        if (!cache || cache.query !== effectiveQuery || cache.caseSensitive !== caseSensitive || cache.wholeWord !== wholeWord) {
-            cache = { query: effectiveQuery, caseSensitive, wholeWord, notes: new Map() };
-            allMatchesCacheRef.current = cache;
-        }
-        const found: Result[] = [];
-        for (const id of blockOrder) {
-            const block = blocks[id];
-            if (!block) continue;
-            const content = block.content ?? cachedBody(id);
-            const title = block.title || block.label;
-            const previous = cache.notes.get(id);
-            if (previous && previous.content === content && previous.title === block.title && previous.label === block.label) {
-                found.push(...previous.results);
-                if (found.length >= 1000) break;
-                continue;
-            }
-            const titleMatch = findTextMatches(block.title, effectiveQuery, caseSensitive, wholeWord, 1)[0];
-            const labelMatch = findTextMatches(block.label, effectiveQuery, caseSensitive, wholeWord, 1)[0];
-            const metadata: Result[] = [];
-            if (titleMatch) metadata.push({
-                key: `${id}:title`, blockId: id, title, label: block.label, kind: 'title', content: block.title, match: titleMatch
-            });
-            if (labelMatch) metadata.push({
-                key: `${id}:label`, blockId: id, title, label: block.label, kind: 'label', content: block.label, match: labelMatch
-            });
-            const noteResults = content === undefined ? metadata : [...metadata, ...findTextMatches(content, effectiveQuery, caseSensitive, wholeWord, 200).map(match => ({
-                key: `${id}:content:${match.from}`, blockId: id, title, label: block.label, kind: 'content' as const, content, match
-            }))];
-            cache.notes.set(id, { content, title: block.title, label: block.label, results: noteResults });
-            found.push(...noteResults);
-            if (found.length >= 1000) break;
-        }
-        return found.slice(0, 1000);
-    }, [query, effectiveQuery, queryIsSettling, scope, caseSensitive, wholeWord, liveViews, blocks, blockOrder, openTabs, activeTab, loadedRevision]);
+        }).sort(compareDocumentPosition);
+        return allSearch.key === allSearchKey ? allSearch.results : [];
+    }, [query, effectiveQuery, queryIsSettling, scope, caseSensitive, wholeWord, liveViews, blocks, blockOrder, openTabs, activeTab, loadedRevision, allSearch, allSearchKey]);
 
     const selected = results.findIndex(result => result.key === selectedKey);
     const rowVirtualizer = useVirtualizer({
@@ -341,7 +363,7 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
         estimateSize: () => 44,
         overscan: 5
     });
-    useEffect(() => { setSelectedKey(null); clearSelectedHighlight(); }, [query, scope, caseSensitive, wholeWord]);
+    useEffect(() => { navigationEpochRef.current++; setSelectedKey(null); clearSelectedHighlight(); }, [query, scope, caseSensitive, wholeWord, workspaceRevision]);
     useEffect(() => {
         if (selected >= 0) rowVirtualizer.scrollToIndex(selected, { align: 'auto' });
     }, [selected, rowVirtualizer]);
@@ -394,8 +416,8 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
         const reveal = (view: EditorView, keepEditorSelection = false) => {
             const doc = view.state.doc.toString();
             let match = result.match;
-            if (doc !== result.content) {
-                const candidates = findTextMatches(doc, effectiveQuery, caseSensitive, wholeWord);
+            if (result.excerpt ? doc.slice(match.from, match.to) !== result.excerpt.matched : doc !== result.content) {
+                const candidates = findTextMatches(doc, effectiveQuery, caseSensitive, wholeWord, Number.MAX_SAFE_INTEGER);
                 if (!candidates.length) return;
                 match = candidates.reduce((closest, candidate) => Math.abs(candidate.from - result.match.from) < Math.abs(closest.from - result.match.from) ? candidate : closest);
             }
@@ -542,7 +564,7 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
             <input ref={inputRef} value={query} placeholder="Find in content…" aria-label="Find in content"
                 className="min-w-0 flex-1 rounded-md bg-base px-2 py-1.5 text-sm outline-none focus:ring-1 focus:ring-accent"
                 onChange={event => { pendingEnterRef.current = null; setQuery(event.target.value); }}
-                onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); if (queryIsSettling) { pendingEnterRef.current = event.shiftKey ? 'previous' : 'next'; setIndexedQuery(query); } else navigate(selected < 0 ? (event.shiftKey ? results.length - 1 : 0) : selected + (event.shiftKey ? -1 : 1)); } else if (event.key === 'Escape') { event.preventDefault(); onClose(); } }} />
+                onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); if (queryIsSettling || (!results.length && progress)) { pendingEnterRef.current = event.shiftKey ? 'previous' : 'next'; setIndexedQuery(query); } else navigate(selected < 0 ? (event.shiftKey ? results.length - 1 : 0) : selected + (event.shiftKey ? -1 : 1)); } else if (event.key === 'Escape') { event.preventDefault(); onClose(); } }} />
             <span className="min-w-12 text-center text-xs text-secondary">{query ? `${selected < 0 ? 0 : selected + 1}/${results.length}${progress ? '+' : ''}` : ''}</span>
             <button type="button" aria-label="Previous match" title="Previous match" onClick={() => navigate(selected < 0 ? results.length - 1 : selected - 1)} disabled={!results.length} className="rounded p-1 hover:bg-outline disabled:opacity-40"><ChevronUp size={16}/></button>
             <button type="button" aria-label="Next match" title="Next match" onClick={() => navigate(selected + 1)} disabled={!results.length} className="rounded p-1 hover:bg-outline disabled:opacity-40"><ChevronDown size={16}/></button>
@@ -568,7 +590,7 @@ export function FindPanel({ onClose }: { onClose: () => void }) {
                         style={{ transform: `translateY(${row.start}px)` }}
                         className={`absolute left-0 top-0 block h-11 w-full rounded border-l-2 px-2 py-1.5 text-left text-xs hover:bg-outline ${row.index === selected ? 'border-accent bg-accent/25' : 'border-transparent'}`}>
                         <span className="block truncate font-semibold text-primary">{result.title}<span className="ml-2 font-normal text-secondary">{result.label}</span></span>
-                        <span className="block truncate text-secondary">{result.kind === 'title' || result.kind === 'visibleTitle' ? 'Title: ' : result.kind === 'label' ? 'Label: ' : result.kind === 'math' ? 'Math: ' : ''}<ResultExcerpt content={result.displayContent ?? result.content} match={result.displayMatch ?? result.match} /></span>
+                        <span className="block truncate text-secondary">{result.kind === 'title' || result.kind === 'visibleTitle' ? 'Title: ' : result.kind === 'label' ? 'Label: ' : result.kind === 'math' ? 'Math: ' : ''}<ResultExcerpt content={result.displayContent ?? result.content} match={result.displayMatch ?? result.match} excerpt={result.excerpt} /></span>
                     </button>;
                 })}
             </div> : <p className="p-3 text-center text-xs text-secondary">{!query ? 'Type to find in notes' : queryIsSettling || progress ? 'Searching notes…' : unreadableCount ? 'No matches in readable notes' : 'No matches'}</p>}

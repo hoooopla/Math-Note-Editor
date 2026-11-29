@@ -1,8 +1,156 @@
 import { expect, test } from 'playwright/test';
-import { findTextMatches, matchExcerpt } from '../src/lib/content-find';
+import { api } from '../src/store/api';
+import { ALL_NOTES_BODY_CACHE_BYTES, ALL_NOTES_BODY_CACHE_ENTRIES, cachedBody, findTextMatches, invalidateIndexedBodies, matchExcerpt, readIndexedBody, resetContentFindCache, scanAllNoteSources } from '../src/lib/content-find';
 
 test.beforeEach(async ({ request }) => {
     expect((await request.post('/api/test/reset')).ok()).toBeTruthy();
+});
+
+test('external edits refresh indexed search and an open embedded outline', async ({ page, request }) => {
+    for (let index = 0; index < 3; index++) {
+        const response = await request.post('/api/blocks', { data: {
+            title: `Refresh child ${index}`, label: `find:refresh-child-${index}`,
+            content: `# Child heading ${index}\nA distinct child.`
+        } });
+        expect(response.ok()).toBeTruthy();
+    }
+    const lastResponse = await request.post('/api/blocks', { data: {
+        title: 'Refresh child 3', label: 'find:refresh-child-3',
+        content: '# Old index heading\noldindexneedle'
+    } });
+    expect(lastResponse.ok()).toBeTruthy();
+    const last = await lastResponse.json();
+    const rootResponse = await request.post('/api/blocks', { data: {
+        title: 'Refresh root', label: 'find:refresh-root',
+        content: [
+            ...Array.from({ length: 3 }, (_, index) => `[[@find:refresh-child-${index}∨]]`),
+            ...Array.from({ length: 240 }, (_, index) => `Spacer line ${index} keeps the last child offscreen.`),
+            '[[@find:refresh-child-3∨]]'
+        ].join('\n')
+    } });
+    expect(rootResponse.ok()).toBeTruthy();
+
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill('find:refresh-root');
+    await search.press('Enter');
+    await page.getByRole('button', { name: 'Open content outline' }).click();
+    const outline = page.getByRole('tree', { name: 'Sections in reading order' });
+    await expect(outline.getByRole('button', { name: 'Old index heading' })).toBeVisible();
+
+    await page.keyboard.press('ControlOrMeta+f');
+    const find = page.getByTestId('content-find-panel');
+    await find.getByLabel('Search scope').selectOption('all');
+    const input = find.getByLabel('Find in content');
+    await input.fill('oldindexneedle');
+    await expect(find.getByRole('listbox').getByRole('option')).toHaveCount(1);
+
+    const updated = await request.put(`/api/blocks/${last.id}`, { data: {
+        baseRevision: last.revision,
+        content: '# New index heading\nnewindexneedle'
+    } });
+    expect(updated.ok()).toBeTruthy();
+    await expect(outline.getByRole('button', { name: 'New index heading' })).toBeVisible();
+    await expect(outline.getByRole('button', { name: 'Old index heading' })).toHaveCount(0);
+    await expect(find.getByRole('listbox').getByRole('option')).toHaveCount(0);
+    await input.fill('newindexneedle');
+    await expect(find.getByRole('listbox').getByRole('option')).toHaveCount(1);
+});
+
+test('an old in-flight source response cannot replace a newer embedded heading', async ({ page, request }) => {
+    for (let index = 0; index < 3; index++) {
+        expect((await request.post('/api/blocks', { data: {
+            title: `Race child ${index}`, label: `find:race-child-${index}`, content: `# Earlier heading ${index}`
+        } })).ok()).toBeTruthy();
+    }
+    const lastResponse = await request.post('/api/blocks', { data: {
+        title: 'Race child 3', label: 'find:race-child-3', content: '# Stale race heading'
+    } });
+    const last = await lastResponse.json();
+    expect((await request.post('/api/blocks', { data: {
+        title: 'Race root', label: 'find:race-root',
+        content: [
+            ...Array.from({ length: 3 }, (_, index) => `[[@find:race-child-${index}∨]]`),
+            ...Array.from({ length: 240 }, (_, index) => `Spacer line ${index} keeps the last child offscreen.`),
+            '[[@find:race-child-3∨]]'
+        ].join('\n')
+    } })).ok()).toBeTruthy();
+
+    let signalStarted!: () => void;
+    let releaseOld!: () => void;
+    const oldRequestStarted = new Promise<void>(resolve => { signalStarted = resolve; });
+    const holdOldResponse = new Promise<void>(resolve => { releaseOld = resolve; });
+    let holdFirst = true;
+    await page.route(`**/api/blocks/${last.id}`, async route => {
+        if (route.request().method() !== 'GET' || !holdFirst) return route.continue();
+        holdFirst = false;
+        const oldResponse = await route.fetch();
+        signalStarted();
+        await holdOldResponse;
+        await route.fulfill({ response: oldResponse });
+    });
+
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill('find:race-root');
+    await search.press('Enter');
+    await page.getByRole('button', { name: 'Open content outline' }).click();
+    await oldRequestStarted;
+    const updated = await request.put(`/api/blocks/${last.id}`, { data: {
+        baseRevision: last.revision, content: '# Fresh race heading'
+    } });
+    expect(updated.ok()).toBeTruthy();
+    releaseOld();
+    const outline = page.getByRole('tree', { name: 'Sections in reading order' });
+    await expect(outline.getByRole('button', { name: 'Fresh race heading' })).toBeVisible();
+    await expect(outline.getByRole('button', { name: 'Stale race heading' })).toHaveCount(0);
+});
+
+test('a newer embedded body response updates its title before the metadata event arrives', async ({ page, request }) => {
+    const child = await (await request.post('/api/blocks', { data: {
+        title: 'Old embedded title', label: 'find:body-ahead-child', content: 'Old embedded body.'
+    } })).json();
+    expect((await request.post('/api/blocks', { data: {
+        title: 'Body ahead root', label: 'find:body-ahead-root',
+        content: '[[@find:body-ahead-child]]'
+    } })).ok()).toBeTruthy();
+
+    // Keep the initial metadata snapshot in the page while the server changes.
+    // Opening the closed embed then receives a newer full block than that snapshot.
+    await page.route('**/api/events', route => route.abort());
+    let childGets = 0;
+    await page.route(`**/api/blocks/${child.id}`, route => {
+        if (route.request().method() === 'GET') childGets++;
+        return route.continue();
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill('find:body-ahead-root');
+    await search.press('Enter');
+
+    const tab = page.locator('[role="tabpanel"][aria-hidden="false"]');
+    const oldTitle = tab.locator('[data-embed-nav-title]').filter({ hasText: 'Old embedded title' });
+    await expect(oldTitle).toBeVisible();
+    expect(childGets).toBe(0);
+
+    const updated = await request.put(`/api/blocks/${child.id}`, { data: {
+        baseRevision: child.revision,
+        title: 'Fresh embedded title',
+        content: 'Fresh embedded body.'
+    } });
+    expect(updated.ok()).toBeTruthy();
+    await expect(oldTitle).toBeVisible();
+
+    await oldTitle.click();
+    const host = tab.getByTestId(`embedded-editor-host-${child.id}`);
+    await expect(host.locator('.cm-content')).toContainText('Fresh embedded body.');
+    await expect(tab.locator('[data-embed-nav-title]').filter({ hasText: 'Fresh embedded title' })).toBeVisible();
+    await expect(tab.getByTestId(`standout-label-${child.id}`)).toHaveAttribute('aria-label', 'Label find:body-ahead-child');
+    await expect(oldTitle).toHaveCount(0);
+    expect(childGets).toBeGreaterThan(0);
 });
 
 test('literal matches keep source offsets after Unicode case folding and excerpt the correct occurrence', () => {
@@ -12,6 +160,212 @@ test('literal matches keep source offsets after Unicode case folding and excerpt
     const matches = findTextMatches(source, 'word');
     expect(matches).toHaveLength(3);
     expect(matchExcerpt(source, matches[1])).toEqual({ before: 'word then ', matched: 'word', after: ' then word' });
+});
+
+test('all-notes scanning retains compact excerpts and stops reading at its ordered result cap', async () => {
+    const notes = Array.from({ length: 20 }, (_, index) => ({ id: `note-${index}`, title: `Note ${index}`, label: `notes/${index}` }));
+    let reads = 0;
+    let retained = [] as Parameters<Parameters<typeof scanAllNoteSources>[0]['publish']>[0];
+    await scanAllNoteSources({
+        notes, query: 'violetlimit', caseSensitive: false, wholeWord: false,
+        cancelled: () => false,
+        loadBody: async () => { reads++; return `${'background '.repeat(100_000)}${'violetlimit '.repeat(210)}`; },
+        publish: results => { retained = results; }
+    });
+    expect(retained).toHaveLength(1000);
+    expect(reads).toBe(8);
+    expect(retained[0].blockId).toBe('note-0');
+    expect(retained[999].blockId).toBe('note-4');
+    expect(retained.every(result => result.content === '' && result.excerpt.matched === 'violetlimit')).toBe(true);
+    // Eight megabytes of input become fewer than 400 KB of retained results.
+    expect(JSON.stringify(retained).length).toBeLessThan(400_000);
+});
+
+test('transient all-notes source reads do not populate the shared outline body cache', async () => {
+    const original = api.loadBlockContent;
+    resetContentFindCache(987654321);
+    api.loadBlockContent = async id => ({ id, title: 'Temporary', label: 'temporary', content: 'x'.repeat(1_000_000) });
+    try {
+        expect((await readIndexedBody('transient', 987654321, false))?.length).toBe(1_000_000);
+        expect(cachedBody('transient')).toBeUndefined();
+        await readIndexedBody('retained', 987654321);
+        expect(cachedBody('retained')?.length).toBe(1_000_000);
+    } finally { api.loadBlockContent = original; }
+});
+
+test('all-notes source reuse stays separate and expires after source or workspace changes', async () => {
+    const original = api.loadBlockContent;
+    resetContentFindCache(987654326);
+    let reads = 0;
+    api.loadBlockContent = async id => ({ id, title: 'Reuse', label: id, content: `version ${++reads}` });
+    try {
+        expect(await readIndexedBody('reuse', 987654326, false)).toBe('version 1');
+        expect(await readIndexedBody('reuse', 987654326, false)).toBe('version 1');
+        expect(reads).toBe(1);
+        expect(cachedBody('reuse')).toBeUndefined();
+        invalidateIndexedBodies(['reuse']);
+        expect(await readIndexedBody('reuse', 987654326, false)).toBe('version 2');
+        resetContentFindCache(987654327);
+        expect(await readIndexedBody('reuse', 987654327, false)).toBe('version 3');
+    } finally { api.loadBlockContent = original; }
+});
+
+test('all-notes source cache evicts the least-recently-used body within its byte budget and skips oversized bodies', async () => {
+    const original = api.loadBlockContent;
+    resetContentFindCache(987654328);
+    let reads = 0;
+    api.loadBlockContent = async id => {
+        reads++;
+        const characters = id === 'oversized' ? ALL_NOTES_BODY_CACHE_BYTES / 2 + 1 : ALL_NOTES_BODY_CACHE_BYTES / 4;
+        return { id, title: 'Budget', label: id, content: 'x'.repeat(characters) };
+    };
+    try {
+        await readIndexedBody('a', 987654328, false);
+        await readIndexedBody('b', 987654328, false);
+        await readIndexedBody('a', 987654328, false);
+        expect(reads).toBe(2);
+        await readIndexedBody('c', 987654328, false);
+        await readIndexedBody('a', 987654328, false);
+        expect(reads).toBe(3);
+        await readIndexedBody('b', 987654328, false);
+        expect(reads).toBe(4);
+        await readIndexedBody('oversized', 987654328, false);
+        await readIndexedBody('oversized', 987654328, false);
+        expect(reads).toBe(6);
+    } finally { api.loadBlockContent = original; }
+});
+
+test('all-notes source cache also bounds the number of tiny entries', async () => {
+    const original = api.loadBlockContent;
+    resetContentFindCache(987654329);
+    let reads = 0;
+    api.loadBlockContent = async id => { reads++; return { id, title: 'Tiny', label: id, content: 'x' }; };
+    try {
+        for (let index = 0; index <= ALL_NOTES_BODY_CACHE_ENTRIES; index++) {
+            await readIndexedBody(`tiny-${index}`, 987654329, false);
+        }
+        expect(reads).toBe(ALL_NOTES_BODY_CACHE_ENTRIES + 1);
+        await readIndexedBody('tiny-1', 987654329, false);
+        expect(reads).toBe(ALL_NOTES_BODY_CACHE_ENTRIES + 1);
+        await readIndexedBody('tiny-0', 987654329, false);
+        expect(reads).toBe(ALL_NOTES_BODY_CACHE_ENTRIES + 2);
+    } finally { api.loadBlockContent = original; }
+});
+
+test('replacing an all-notes scan cannot exceed four backend reads', async () => {
+    const original = api.loadBlockContent;
+    resetContentFindCache(987654322);
+    const notes = Array.from({ length: 16 }, (_, index) => ({ id: `queue-${index}`, title: `Queue ${index}`, label: `queue/${index}` }));
+    let active = 0;
+    let maxActive = 0;
+    let held = 0;
+    let signalHeld!: () => void;
+    let release!: () => void;
+    const oldBatchStarted = new Promise<void>(resolve => { signalHeld = resolve; });
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let oldCancelled = false;
+    api.loadBlockContent = async id => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        if (Number(id.slice(6)) >= 4 && !oldCancelled) {
+            if (++held === 4) signalHeld();
+            await hold;
+        }
+        await new Promise(resolve => setTimeout(resolve, 1));
+        active--;
+        return { id, title: 'Queue', label: id, content: 'freshviolet' };
+    };
+    try {
+        const old = scanAllNoteSources({
+            notes, query: 'oldviolet', caseSensitive: false, wholeWord: false,
+            cancelled: () => oldCancelled,
+            loadBody: id => readIndexedBody(id, 987654322, false, () => oldCancelled),
+            publish: () => undefined
+        });
+        await oldBatchStarted;
+        oldCancelled = true;
+        let final = [] as Parameters<Parameters<typeof scanAllNoteSources>[0]['publish']>[0];
+        const latest = scanAllNoteSources({
+            notes, query: 'freshviolet', caseSensitive: false, wholeWord: false,
+            cancelled: () => false,
+            loadBody: id => readIndexedBody(id, 987654322, false),
+            publish: results => { final = results; }
+        });
+        release();
+        await Promise.all([old, latest]);
+        expect(maxActive).toBe(4);
+        expect(final).toHaveLength(notes.length);
+        expect(final.every(result => result.excerpt.matched === 'freshviolet')).toBe(true);
+    } finally { release(); api.loadBlockContent = original; }
+});
+
+test('a live source consumer keeps a queued read after its first query is cancelled', async () => {
+    const original = api.loadBlockContent;
+    resetContentFindCache(987654323);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    api.loadBlockContent = async id => {
+        if (id.startsWith('held-')) await hold;
+        return { id, title: 'Queued', label: id, content: 'current source' };
+    };
+    try {
+        const held = Array.from({ length: 4 }, (_, index) => readIndexedBody(`held-${index}`, 987654323, false));
+        resetContentFindCache(987654324);
+        let obsolete = false;
+        const abandoned = Array.from({ length: 4 }, (_, index) => readIndexedBody(`joined-${index}`, 987654324, false, () => obsolete));
+        obsolete = true;
+        const current = Array.from({ length: 4 }, (_, index) => readIndexedBody(`joined-${index}`, 987654324, true));
+        release();
+        expect(await Promise.all(current)).toEqual(Array(4).fill('current source'));
+        await Promise.all([...held, ...abandoned]);
+    } finally { release(); api.loadBlockContent = original; }
+});
+
+test('reordered live reads do not join skipped requests before their cleanup microtask', async () => {
+    const original = api.loadBlockContent;
+    resetContentFindCache(987654325);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    api.loadBlockContent = async id => {
+        if (id.startsWith('held-')) await hold;
+        return { id, title: 'Reordered', label: id, content: 'live source' };
+    };
+    try {
+        const held = Array.from({ length: 4 }, (_, index) => readIndexedBody(`held-${index}`, 987654325, false));
+        let obsolete = false;
+        const abandoned = ['a', 'b', 'c', 'd'].map(id => readIndexedBody(id, 987654325, false, () => obsolete));
+        obsolete = true;
+        // Enqueuing z prunes a-d, before any promise cleanup microtask runs.
+        const current = ['z', 'a', 'b', 'c'].map(id => readIndexedBody(id, 987654325, false));
+        release();
+        expect(await Promise.all(current)).toEqual(Array(4).fill('live source'));
+        await Promise.all([...held, ...abandoned]);
+    } finally { release(); api.loadBlockContent = original; }
+});
+
+test('all notes keeps a distant oversized-source match after scanning without retaining its body', async ({ page, request }) => {
+    const source = `${'Ordinary line.\n'.repeat(70_000)}Distant violetsource match.`;
+    const note = await (await request.post('/api/blocks', { data: {
+        title: 'Oversized source', label: 'find:oversized-source', content: source
+    } })).json();
+    await page.goto('/');
+    await page.keyboard.press('ControlOrMeta+f');
+    const find = page.getByTestId('content-find-panel');
+    await find.getByLabel('Search scope').selectOption('all');
+    const input = find.getByLabel('Find in content');
+    await input.fill('violetsource');
+    const result = find.getByRole('listbox').getByRole('option');
+    await expect(result).toHaveCount(1);
+    await expect(result).toContainText('Distant violetsource match.');
+    expect(await page.evaluate(async id => {
+        const url = '/src/lib/content-find.ts';
+        const { cachedBody } = await import(url);
+        return cachedBody(id) === undefined;
+    }, note.id)).toBe(true);
+    await input.press('Enter');
+    await expect(input).toBeFocused();
+    await expect(page.locator('[role="tabpanel"][aria-hidden="false"] .cm-find-exact-match')).toHaveText('violetsource');
+    await expect(result).toHaveCount(1);
 });
 
 test('all notes enforces the per-note and overall result limits', async ({ page, request }) => {
@@ -46,6 +400,7 @@ test('a slower body response cannot bring back results from a replaced all-notes
         await route.continue();
     });
     await page.goto('/');
+    await expect(page.locator('[data-find-root="true"] .cm-content').first()).toBeVisible();
     await page.keyboard.press('ControlOrMeta+f');
     const find = page.getByTestId('content-find-panel');
     await find.getByLabel('Search scope').selectOption('all');

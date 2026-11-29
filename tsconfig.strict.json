@@ -1,0 +1,22 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitReturns": true
+  },
+  "include": [
+    "src/lib/atomic-file.ts",
+    "src/lib/server-request-boundary.ts",
+    "src/lib/asset-reference.ts",
+    "src/lib/image-geometry.ts",
+    "src/lib/image-upload-policy.ts",
+    "src/lib/label-policy.ts",
+    "src/lib/workspace-validation.ts",
+    "src/lib/embedded-link-syntax.ts",
+    "src/lib/draft-recovery.ts",
+    "src/lib/embedded-prefetch.ts",
+    "src/lib/math-explanation-focus.ts",
+    "src/lib/editor-history-selection.ts"
+  ]
+}
