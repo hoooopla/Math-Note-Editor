@@ -402,9 +402,11 @@ async function createWindow() {
     openExternal(url);
     return { action: 'deny' };
   });
+  let pendingNavigation = null;
+  let preparingNavigation = false;
   mainWindow.webContents.on('will-navigate', (event, url) => {
     try {
-      if (new URL(url).origin === activeServer?.origin) return;
+      if (new URL(url).origin === activeServer?.origin) { pendingNavigation = url; return; }
     } catch {}
     event.preventDefault();
     openExternal(url);
@@ -412,6 +414,25 @@ async function createWindow() {
   mainWindow.webContents.on('will-redirect', (event, url) => {
     try { if (new URL(url).origin === activeServer?.origin) return; } catch {}
     event.preventDefault();
+  });
+  mainWindow.webContents.on('did-finish-load', () => { pendingNavigation = null; });
+  mainWindow.webContents.on('will-prevent-unload', event => {
+    // Do not override the renderer's cancellation. Keep it alive while saving:
+    // keepalive fetches can otherwise lose their frame identity and credential.
+    if (allowQuit) { event.preventDefault(); return; }
+    if (preparingNavigation || quitStarted) return;
+    preparingNavigation = true;
+    const contents = mainWindow.webContents;
+    const origin = activeServer?.origin;
+    const target = pendingNavigation || contents.getURL();
+    void flushRenderer().finally(() => { preparingNavigation = false; pendingNavigation = null; }).then(() => {
+      if (contents.isDestroyed() || activeServer?.origin !== origin) return;
+      return contents.loadURL(target);
+    }).catch(error => {
+      if (!contents.isDestroyed() && error?.code !== 'ERR_ABORTED') {
+        dialog.showErrorBox('Could not reload the workspace', error instanceof Error ? error.message : String(error));
+      }
+    });
   });
   await mainWindow.loadURL(`http://127.0.0.1:${port}`);
   mainWindow.on('close', event => {

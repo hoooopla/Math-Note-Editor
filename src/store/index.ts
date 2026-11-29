@@ -17,6 +17,11 @@ import { googleDriveWorkspace } from '../lib/google-drive-workspace';
 import { discardRecoveryDraft, getLocalRecoveryDraft, loadRecoveryDrafts, saveRecoveryDraft, type RecoveryDraft, type RecoveryWorkspace } from '../lib/draft-recovery';
 import { continuousEditorEdits, readHistorySelection, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelectionRestore } from '../lib/editor-history-selection';
 
+/** Native reload must keep the frame alive until these writes finish. */
+export function hasPendingWorkspaceWrites() {
+  return dirtyBlockVersions.size > 0 || blockSaveChains.size > 0 || useStore.getState().historyState.busy;
+}
+
 export interface BlockData {
   id: string;
   title: string;

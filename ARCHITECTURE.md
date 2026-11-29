@@ -336,6 +336,15 @@ storage modes retain their existing service-worker behavior.
 
 The window may navigate only within its application origin. External HTTP, HTTPS, and mail links are denied in the embedded window and opened through the operating system. Closing the window first asks the renderer to flush pending writes before the server and application exit.
 
+A native reload or same-origin navigation with pending writes is canceled by
+`beforeunload`. Electron then asks the still-live renderer to flush and resumes
+navigation only after that succeeds. This also handles notes larger than the
+browser keepalive budget. Frame ownership can disappear before unload-time
+requests reach Electron's authentication hook, so accepting unidentified requests
+is not a safe substitute. A failed flush keeps the editor open; an in-progress
+undo/redo must finish before leaving. The existing explicit Quit Anyway choice
+still permits exiting after a failed save.
+
 ## Server API boundaries
 
 `server.ts` provides endpoints for:

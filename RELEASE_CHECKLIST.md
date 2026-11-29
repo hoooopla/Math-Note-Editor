@@ -48,6 +48,14 @@ source.
   a staging location, then verify offline/online update, pending-save handling,
   panel retry, and reload. Production tests block service workers for isolation.
 
+The supplementary local WebKit 26.5 probe on 2026-11-29 passed 39 of 46 checks
+covering mobile reading, headings, dialogs, and explanation keyboard interaction.
+Five failures involved returning focus after closing a dialog; two involved
+heading Enter/Backspace or resuming editor input from an explanation. These are
+unresolved compatibility findings. Compare with the previous version and verify
+them in native Safari before claiming Safari compatibility; this probe does not
+establish that 1.2.0 introduced them.
+
 ## Dependency review
 
 The compatible 1.2.0 updates address the reported high/critical findings. Keep

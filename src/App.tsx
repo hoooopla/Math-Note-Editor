@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { EditorView } from "@codemirror/view";
-import { getOrderedBlocks, useStore } from "./store";
+import { getOrderedBlocks, hasPendingWorkspaceWrites, useStore } from "./store";
 import { preloadGoogleSignIn } from "./lib/google-drive-workspace";
 import { flushRecoveryWritesOnExit } from "./lib/draft-recovery";
 import { BlockContainer } from "./components/Block";
@@ -336,19 +336,33 @@ export default function App() {
     }, []);
 
     useEffect(() => {
-        return window.mathNotesDesktop?.onPrepareWorkspaceChange(() => useStore.getState().flushPendingSaves());
+        return window.mathNotesDesktop?.onPrepareWorkspaceChange(() => {
+            const store = useStore.getState();
+            if (store.historyState.busy) throw new Error('Wait for undo or redo to finish before leaving this workspace.');
+            return store.flushPendingSaves();
+        });
     }, []);
 
     useEffect(() => {
         const handlePageHide = () => { flushRecoveryWritesOnExit(); void flushPendingSaves(); };
+        const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+            if (window.mathNotesDesktop && hasPendingWorkspaceWrites()) {
+                // Electron cancels this attempt, flushes through the still-live
+                // authenticated frame, and resumes the navigation after saving.
+                event.preventDefault();
+                event.returnValue = '';
+            }
+        };
         const handleVisibilityChange = () => {
             if (document.visibilityState === 'hidden') { flushRecoveryWritesOnExit(); void flushPendingSaves(); }
         };
 
         window.addEventListener('pagehide', handlePageHide);
+        window.addEventListener('beforeunload', handleBeforeUnload);
         document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
             window.removeEventListener('pagehide', handlePageHide);
+            window.removeEventListener('beforeunload', handleBeforeUnload);
             document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
     }, [flushPendingSaves]);

@@ -38,14 +38,22 @@ try {
   await desktop.evaluate(({ session }) => {
     globalThis.securityRequestDiagnostics = [];
     session.defaultSession.webRequest.onSendHeaders(details => {
-      globalThis.securityRequestDiagnostics.push({ path: new URL(details.url).pathname,
-        type: details.resourceType, contents: details.webContentsId,
+      globalThis.securityRequestDiagnostics.push({ stage: 'headers', path: new URL(details.url).pathname,
+        method: details.method, type: details.resourceType, contents: details.webContentsId,
         frame: details.frame?.url, parent: details.frame?.parent?.url,
         authenticated: Object.keys(details.requestHeaders).some(name => name.toLowerCase() === 'x-math-note-session') });
     });
   });
   const failures = [];
   page.on('pageerror', error => failures.push(error.message));
+  page.on('dialog', dialog => {
+    // Electron can cancel the unload before CDP handles its corresponding
+    // beforeunload notification. Do not let Playwright's automatic handler
+    // turn that already-closed notification into an unhandled rejection.
+    void dialog.dismiss().catch(error => {
+      if (!/No dialog is showing/.test(error.message)) failures.push(error.message);
+    });
+  });
   await page.waitForURL(/^http:\/\/127\.0\.0\.1:\d+\//, { timeout: 45_000 });
   await page.getByRole('button', { name: 'Search', exact: true }).waitFor();
   const origin = new URL(page.url()).origin;
@@ -111,10 +119,39 @@ try {
   await page.reload();
   await page.getByRole('button', { name: 'Search', exact: true }).waitFor();
   const deadline = Date.now() + 5000;
-  while (!(await fs.readFile(path.join(workspace, noteName), 'utf8')).includes('An edit saved while reloading')) {
+  while (!(await fs.readFile(path.join(workspace, noteName), 'utf8')).includes('An edit saved while reloading the desktop window.')) {
     if (Date.now() > deadline) throw new Error('The note edit did not reach its file across an immediate reload');
     await new Promise(resolve => setTimeout(resolve, 100));
   }
+
+  // A failed flush cancels reload and keeps the actual editor available.
+  await desktop.evaluate(({ dialog }) => {
+    globalThis.originalReloadErrorBox = dialog.showErrorBox;
+    globalThis.reloadError = null;
+    dialog.showErrorBox = (title, message) => { globalThis.reloadError = { title, message }; };
+  });
+  const failedSaveRoute = `**/api/blocks/${note.id}`;
+  await page.route(failedSaveRoute, route => route.request().method() === 'PUT'
+    ? route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'Isolated test save failure' }) })
+    : route.continue());
+  await editor.fill('An unsaved edit must remain after a failed reload.');
+  let reloads = 0;
+  const countReload = () => { reloads++; };
+  page.on('domcontentloaded', countReload);
+  await page.evaluate(() => { window.location.reload(); });
+  const failureDeadline = Date.now() + 6000;
+  while (!(await desktop.evaluate(() => globalThis.reloadError))) {
+    if (Date.now() > failureDeadline) throw new Error('A failed reload did not report its save error');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.equal(reloads, 0, 'A failed save must cancel reload');
+  assert.equal(await editor.textContent(), 'An unsaved edit must remain after a failed reload.');
+  page.off('domcontentloaded', countReload);
+  await page.unroute(failedSaveRoute);
+  await desktop.evaluate(({ dialog }) => { dialog.showErrorBox = globalThis.originalReloadErrorBox; });
+  await page.reload();
+  await editor.waitFor();
+  assert.match(await fs.readFile(path.join(workspace, noteName), 'utf8'), /An unsaved edit must remain after a failed reload\./);
 
   // Native Edit-menu commands must restore the workspace editor's selection,
   // not just change text or invoke Chromium's independent DOM undo stack.
@@ -187,7 +224,7 @@ try {
   await page.getByRole('button', { name: 'Search', exact: true }).waitFor();
   assert.deepEqual(failures, []);
   succeeded = true;
-  console.log('Desktop security passed: automatic auth, private files, saves, images, native undo/redo selections, TikZ diagrams, live updates, draft storage, external header isolation, window isolation, workspace switching and navigation.');
+  console.log('Desktop security passed: automatic auth, private files, saves, guarded reloads and save failures, images, native undo/redo selections, TikZ diagrams, live updates, draft storage, external header isolation, window isolation, workspace switching and navigation.');
 } catch (error) {
   if (desktop) console.error('Request diagnostics:', await desktop.evaluate(() => globalThis.securityRequestDiagnostics).catch(() => 'unavailable'));
   throw error;
