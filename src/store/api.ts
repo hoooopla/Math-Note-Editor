@@ -143,7 +143,7 @@ export interface BackendApi {
     listAssets: () => Promise<string[]>;
     getAssetUrl: (path: string) => Promise<string>;
     previewAssetMove: (source: string, destination: string) => Promise<AssetMovePlan>;
-    commitAssetMove: (plan: AssetMovePlan) => Promise<{ plan: AssetMovePlan; updatedBlocks: BlockData[]; warning?: string }>;
+    commitAssetMove: (plan: AssetMovePlan) => Promise<{ plan: AssetMovePlan; updatedBlocks: BlockData[]; previousBlocks?: BlockData[]; warning?: string }>;
     setViewerFiles: (files: readonly File[]) => void;
     loadBlocks: () => Promise<BlockData[]>;
     loadBlockContent: (id: string) => Promise<BlockData | null>;
@@ -153,8 +153,13 @@ export interface BackendApi {
     repairDuplicateLabel: (id: string, newLabel: string) => Promise<BlockData>;
     undoDuplicateLabelRepair: (id: string, currentLabel: string, oldLabel: string) => Promise<BlockData>;
     previewRelabel: (oldPrefix: string, newPrefix: string) => Promise<SafeRelabelPlan>;
-    commitRelabel: (plan: SafeRelabelPlan) => Promise<{ plan: SafeRelabelPlan, updatedBlocks: BlockData[] }>;
+    commitRelabel: (plan: SafeRelabelPlan) => Promise<{ plan: SafeRelabelPlan, updatedBlocks: BlockData[], previousBlocks?: BlockData[] }>;
     deleteBlock: (id: string, baseRevision?: string) => Promise<void>;
+}
+
+function originalChangedBlocks(blocks: BlockData[], updated: BlockData[]) {
+    const changedIds = new Set(updated.map(block => block.id));
+    return blocks.filter(block => changedIds.has(block.id));
 }
 
 let dirHandle: FileSystemDirectoryHandle | null = null;
@@ -712,7 +717,7 @@ export const api: BackendApi = {
             let warning: string | undefined;
             try { await googleDriveWorkspace.deleteAsset(plan.source); }
             catch { warning = 'The notes now use the new image, but the original could not be removed. Both copies remain; remove the old one after checking the workspace.'; }
-            return { plan, updatedBlocks: written, warning };
+            return { plan, updatedBlocks: written, previousBlocks: originalChangedBlocks(blocks, written), warning };
         }
         const prepared = await Promise.all(updatedBlocks.map(async block => {
             const file = await getFileLocationByBlockId(block.id);
@@ -746,7 +751,7 @@ export const api: BackendApi = {
             await backupLocalFile({ handle, directory: source.directory, name: source.name, relativePath: plan.source });
             await source.directory.removeEntry(source.name);
         } catch { warning = 'The notes now use the new image, but the original could not be removed. Both copies remain; remove the old one after checking the workspace.'; }
-        return { plan, updatedBlocks, warning };
+        return { plan, updatedBlocks, previousBlocks: originalChangedBlocks(blocks, updatedBlocks), warning };
     },
     loadBlocks: async () => {
         if (useServer) {
@@ -1080,7 +1085,7 @@ export const api: BackendApi = {
                     }
                     throw new Error(`Rename stopped before every note was updated. ${String(error)}${rollbackErrors.length ? ` Rollback also failed for ${rollbackErrors.join('; ')}. Review those notes in Drive.` : ''}`);
                 }
-                return { plan: current, updatedBlocks };
+                return { plan: current, updatedBlocks, previousBlocks: originalChangedBlocks(blocks, updatedBlocks) };
             }
             const updatedBlocks: BlockData[] = [];
             const prepared: Array<{ file: LocalBlockFile, original: string, updated: BlockData }> = [];
@@ -1124,7 +1129,7 @@ export const api: BackendApi = {
                 if (rollbackErrors.length) throw new Error(`${String(error)} Rollback could not safely restore ${rollbackErrors.join('; ')}; review those notes.`);
                 throw error;
             }
-            return { plan: current, updatedBlocks };
+            return { plan: current, updatedBlocks, previousBlocks: originalChangedBlocks(blocks, updatedBlocks) };
         }
         throw new Error(api.mode === 'viewer' ? 'Read-only viewer cannot relabel blocks' : 'No writable backend is connected');
     },

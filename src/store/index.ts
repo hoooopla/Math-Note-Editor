@@ -861,6 +861,7 @@ export const useStore = create<AppState>((set, get) => ({
         set(state => ({ assetRevision: state.assetRevision + 1 }));
         throw error;
       }
+      for (const block of result.previousBlocks || []) before[block.id] = block.content || '';
       invalidateImageAsset(result.plan.source);
       invalidateImageAsset(result.plan.destination);
       set(state => {
@@ -1383,6 +1384,9 @@ export const useStore = create<AppState>((set, get) => ({
       await get().loadBlocks();
       throw error;
     }
+    // Use the storage snapshot used by the transaction, rather than a source
+    // cache that may predate an external edit or a delayed live-update event.
+    for (const block of result.previousBlocks || []) before[block.id] = { ...before[block.id], ...block };
     set(state => {
       const blocksById = { ...state.blocksById };
       const labelMap = new Map<string, string>();

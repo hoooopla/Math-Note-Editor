@@ -154,6 +154,14 @@ The planner handles rename, move, parent insertion/removal, virtual ancestors, r
 
 Preview plans include a deterministic signature and workspace revision. The server recomputes the plan during commit instead of trusting client-supplied mutations. If any write fails, snapshots are used to restore the pre-commit files.
 
+Server relabel and image-move snapshots read current disk contents, including
+already-cached notes; file-watcher timing is not transaction authority. This adds
+fresh reads to these explicit workspace actions, without changing reading or
+editing caches. Commit responses include the previous versions of changed notes
+from the transaction itself. All writable backends supply these versions for
+undo/redo, so a stale editor cache cannot undo an unrelated external title edit
+or reject redo after preserving external content.
+
 ## Duplicate-label recovery
 
 Duplicate labels cannot be resolved safely by selecting an arbitrary winner. The workspace validator groups conflicts and removes the label from the normal lookup index.

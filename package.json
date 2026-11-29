@@ -10,7 +10,7 @@
     "dev": "tsx server.ts",
     "dev:test": "tsx server.ts --test-mode",
     "test:e2e": "playwright test --grep-invert @stress",
-    "test:real-workspace": "playwright test --config=playwright.real-workspace.config.ts",
+    "test:real-workspace": "npm run build && playwright test --config=playwright.real-workspace.config.ts",
     "test:stress:browser": "playwright test --grep @stress tests/stress.spec.ts",
     "test:stress:desktop": "node scripts/stress-desktop.mjs",
     "test:security": "node --import tsx --test scripts/server-boundary.test.ts scripts/desktop-session.test.cjs",

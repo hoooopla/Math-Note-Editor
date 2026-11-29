@@ -17,7 +17,7 @@ export default defineConfig({
     outputDir: '.playwright-results/real-workspace',
     use: { baseURL: `http://127.0.0.1:${port}`, serviceWorkers: 'block', trace: 'retain-on-failure' },
     webServer: {
-        command: `npm run dev -- --port ${port}`,
+        command: `npm run dev -- --production --port ${port}`,
         env: { MATH_NOTE_WORKSPACE: workspace, DISABLE_HMR: 'true' },
         url: `http://127.0.0.1:${port}/api/runtime`,
         reuseExistingServer: false,

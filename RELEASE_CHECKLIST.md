@@ -31,6 +31,12 @@ tests deliberately fail real hashed JS/CSS downloads and hold/fail saves. The
 packaged smoke checks the actual app binary, not just Electron launched from
 source.
 
+The disk-backed suite builds and serves the production client against a real
+temporary workspace. This also avoids sharing Vite's development dependency
+cache between differently configured test servers. Run development suites
+sequentially when they share one checkout; changing the HTTP port alone does not
+isolate that cache.
+
 ## Checks requiring another platform or manual interaction
 
 - Windows and Linux: complete the desktop CI matrix, then install and launch the

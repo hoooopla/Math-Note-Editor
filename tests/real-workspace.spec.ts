@@ -63,6 +63,41 @@ test('a stale recovery discard preserves the newer draft on disk', async ({ requ
     expect((await (await request.get('/api/recovery')).json()).drafts).toEqual([]);
 });
 
+test('fresh transformation previews include external edits to already-cached notes', async ({ request }) => {
+    const target = await (await request.post('/api/blocks', { data: {
+        title: 'Fresh target', label: 'real:fresh-target', content: 'Target'
+    } })).json();
+    const reference = await (await request.post('/api/blocks', { data: {
+        title: 'Fresh reference', label: 'real:fresh-reference', content: 'Cached [[real:fresh-target]]'
+    } })).json();
+    const file = await notePath(reference.id);
+    await fs.writeFile(file, (await fs.readFile(file, 'utf8')).replace('Cached [[', 'External edit [['));
+    const plan = await (await request.post('/api/relabel/preview', { data: {
+        oldPrefix: target.label, newPrefix: 'real:fresh-renamed'
+    } })).json();
+    expect(plan.referenceImpacts.find((impact: { blockId: string }) => impact.blockId === reference.id).contextBefore).toContain('External edit');
+    const relabel = await request.post('/api/relabel/commit', { data: {
+        oldPrefix: target.label, newPrefix: 'real:fresh-renamed', revision: plan.revision, signature: plan.signature
+    } });
+    expect(relabel.ok(), await relabel.text()).toBe(true);
+    expect(await fs.readFile(file, 'utf8')).toContain('External edit [[real:fresh-renamed]]');
+
+    const upload = await request.post('/api/assets', { data: {
+        filePath: 'assets/fresh.gif', content: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+    } });
+    expect(upload.ok()).toBe(true);
+    await fs.appendFile(file, '\n<img src="assets/fresh.gif" />');
+    const imagePlan = await (await request.post('/api/assets/move/preview', { data: {
+        source: 'assets/fresh.gif', destination: 'assets/fresh-moved.gif'
+    } })).json();
+    expect(imagePlan.impacts.some((impact: { blockId: string }) => impact.blockId === reference.id)).toBe(true);
+    const move = await request.post('/api/assets/move/commit', { data: {
+        source: 'assets/fresh.gif', destination: 'assets/fresh-moved.gif', revision: imagePlan.revision
+    } });
+    expect(move.ok(), await move.text()).toBe(true);
+    expect(await fs.readFile(file, 'utf8')).toContain('assets/fresh-moved.gif');
+});
+
 test('real files survive editing, relabeling, image moves, and an external conflict', async ({ page, request }) => {
     test.setTimeout(90_000);
     const runtime = await (await request.get('/api/runtime')).json();

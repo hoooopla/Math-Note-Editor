@@ -354,8 +354,7 @@ async function createRelabelPlan(oldPrefixInput: unknown, newPrefixInput: unknow
             .filter(([, block]) => block.content !== undefined)
             .map(([id]) => id)
     );
-    await mapWithConcurrency(Array.from(blocksMap.keys()), 16, ensureBlockContent);
-    const blocks = Array.from(blocksMap.values()).filter((block): block is BlockData & { content: string } => block.content !== undefined);
+    const blocks = await readTransformationBlocks();
     const plan = buildSafeRelabelPlan(blocks, oldPrefix, newPrefix);
     plan.revision = relabelRevision(blocks);
     plan.signature = crypto.createHash("sha256").update(relabelPlanSignatureInput(plan)).digest("hex");
@@ -506,6 +505,13 @@ async function readCurrentBlock(id: string): Promise<BlockData | null> {
     return block;
 }
 
+async function readTransformationBlocks() {
+    // A watcher can deliver an external edit after the user requests a fresh
+    // preview. Transaction snapshots must read disk even for cached bodies.
+    const blocks = await mapWithConcurrency(Array.from(blocksMap.keys()), 16, readCurrentBlock);
+    return blocks.filter((block): block is BlockData & { content: string } => block?.content !== undefined);
+}
+
 async function initBlocks() {
     blocksMap.clear();
     blockIdToFileMap.clear();
@@ -646,8 +652,7 @@ async function createAssetMovePlan(sourceInput: string, destinationInput: string
     const bytes = testAsset?.buffer || await fs.readFile(target).catch(() => null);
     const sourceVersion = bytes ? crypto.createHash('sha256').update(bytes).digest('hex') : '';
     const loadedBefore = new Set(Array.from(blocksMap.entries()).filter(([, block]) => block.content !== undefined).map(([id]) => id));
-    await mapWithConcurrency(Array.from(blocksMap.keys()), 16, ensureBlockContent);
-    const blocks = Array.from(blocksMap.values()).filter((block): block is BlockData & { content: string } => block.content !== undefined);
+    const blocks = await readTransformationBlocks();
     const assets = await listWorkspaceAssets();
     const plan = buildAssetMovePlan(blocks, assets, sourceInput, destinationInput, sourceVersion);
     for (const impact of plan.impacts) impact.fileName = blockIdToFileMap.get(impact.blockId);
@@ -702,7 +707,8 @@ app.post('/api/assets/move/commit', async (req, res) => {
             if (testAsset) testAssets.delete(plan.source.slice('assets/'.length));
             else { await backupWorkspaceFile(sourceTarget); await fs.unlink(sourceTarget); }
         } catch { warning = 'The notes now use the new image, but the original could not be removed. Both copies remain; remove the old one after checking the workspace.'; }
-        res.json({ plan, updatedBlocks, warning });
+        const changedIds = new Set(updatedBlocks.map(block => block.id));
+        res.json({ plan, updatedBlocks, previousBlocks: blocks.filter(block => changedIds.has(block.id)), warning });
     } catch (error) {
         notifyClients({ type: 'reload' });
         res.status(500).json({ error: String(error) });
@@ -1048,7 +1054,8 @@ app.post("/api/relabel/commit", async (req, res) => {
         for (const block of updatedBlocks) block.revision = blockRevision(block);
         for (const block of updatedBlocks) blocksMap.set(block.id, block);
         for (const block of updatedBlocks) notifyClients({ type: "update", block });
-        res.json({ plan, updatedBlocks });
+        const changedIds = new Set(updatedBlocks.map(block => block.id));
+        res.json({ plan, updatedBlocks, previousBlocks: blocks.filter(block => changedIds.has(block.id)) });
     } catch (e) {
         res.status(500).json({ error: String(e) });
     } finally {
