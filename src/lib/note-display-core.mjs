@@ -59,6 +59,9 @@ export function parseEmbeddedText(rawInput) {
 }
 
 export function parseEmbeddedLinks(documentText) {
+    // No embedded link can exist without its opener. Math-only and prose
+    // documents avoid constructing dollar-position sets for every line.
+    if (!documentText.includes('[[')) return [];
     const links = [];
     const documentMathDollars = new Set();
     let lineStart = 0;

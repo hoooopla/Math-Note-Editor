@@ -20,6 +20,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm audit --audit-level=high
       - name: Install Playwright browser (Linux)
         if: runner.os == 'Linux'
         run: npx playwright install --with-deps chromium
@@ -27,8 +28,28 @@ jobs:
         if: runner.os != 'Linux'
         run: npx playwright install chromium
       - run: npm run lint
+      - run: npm run test:security
       - run: npm run test:atomic-saves
+      - run: npm run test:prefetch
+      - run: npm run test:syntax
       - run: npm run test:e2e
+      - run: npm run test:real-workspace
+      - run: npm run build:desktop
+      - run: npx playwright test --config=playwright.release.config.ts
+      - run: npm run test:desktop-server
+      - name: Desktop authentication smoke (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum npm run test:desktop-security
+      - name: Desktop authentication smoke (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: npm run test:desktop-security
+      - run: npx electron-builder --publish never
+      - name: Packaged app launch and workspace smoke (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum npm run test:packaged-desktop
+      - name: Packaged app launch and workspace smoke (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: npm run test:packaged-desktop
       - name: Upload browser failure traces
         if: failure()
         uses: actions/upload-artifact@v4
@@ -37,9 +58,6 @@ jobs:
           path: .playwright-results
           include-hidden-files: true
           if-no-files-found: warn
-      - run: npm run build:desktop
-      - run: npm run test:desktop-server
-      - run: npx electron-builder --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: math-note-editor-${{ runner.os }}

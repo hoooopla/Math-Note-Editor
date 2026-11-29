@@ -51,25 +51,22 @@ body {
   background-color: var(--color-base);
 }
 
-/* Keep the full toolbar reachable by swiping on iPhone and iPad. */
-.mobile-toolbar {
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  touch-action: pan-x;
-  scrollbar-width: none;
-}
-
-.mobile-toolbar::-webkit-scrollbar {
-  display: none;
-}
-
 /* A horizontal tab strip must not acquire a tiny vertical scroll range. */
 .open-tabs-strip {
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   touch-action: pan-x;
+}
+
+/* Show keyboard focus on the row itself, never around its expanded subtree. */
+.outline-treeitem {
+  outline: none;
+}
+
+.outline-treeitem:focus-visible > [data-outline-row] {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
 }
 
 ::selection {
@@ -95,6 +92,14 @@ body {
   max-width: 100%;
   height: auto;
   margin: 0 auto;
+}
+
+/* General drawings preserve the author's colors, including deliberate black
+   and white fills. A neutral paper surface keeps them legible in either theme. */
+.cm-tikz-picture-image {
+  background: #fff;
+  border-radius: 4px;
+  padding: 8px;
 }
 
 .cm-tikzcd-loading {
@@ -357,6 +362,10 @@ body {
 .math-explanation-popover:has(.cm-math-block) {
   max-width: min(900px, calc(100vw - 24px));
 }
+.math-explanation-popover:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
 .math-explanation-header {
   display: flex;
   align-items: center;
@@ -547,7 +556,17 @@ body {
   min-width: 0;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 640px) and (hover: none) {
+  /* Hover-only metadata and the new-tab hint are invisible on touch screens.
+     Remove them from layout so they cannot create blank rows below a title. */
+  .standout-title-row .standout-label-tail,
+  .standout-title-row > .standout-title-label-group,
+  .standout-title-row > .standout-title-content + span {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) and (hover: hover) {
   .standout-title-row,
   .standout-title-content {
     flex-wrap: wrap;

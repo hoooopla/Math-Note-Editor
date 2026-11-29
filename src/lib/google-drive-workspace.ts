@@ -330,8 +330,10 @@ export const googleDriveWorkspace = {
     },
     async loadBlock(id: string): Promise<BlockData | null> {
         const file = fileByBlockId.get(id); if (!file) return null;
+        const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version`)).json() as DriveFile;
+        fileByBlockId.set(id, latest);
         const { data, content } = parseFrontmatter(await readText(file.id));
-        return { id, title: normalizeBlockTitle(metadataText(data.title, file.name.replace(/\.md$/i, ''))), label: normalizeBlockLabel(metadataText(data.label, file.name.replace(/\.md$/i, ''))), content, references: computeReferences(content), revision: file.version, _fileMeta: { driveFileId: file.id, version: file.version, fileName: file.name } };
+        return { id, title: normalizeBlockTitle(metadataText(data.title, latest.name.replace(/\.md$/i, ''))), label: normalizeBlockLabel(metadataText(data.label, latest.name.replace(/\.md$/i, ''))), content, references: computeReferences(content), revision: latest.version, _fileMeta: { driveFileId: latest.id, version: latest.version, fileName: latest.name } };
     },
     async addBlock(data: Partial<BlockData>) {
         const block = { id: uuidv4(), title: normalizeBlockTitle(metadataText(data.title, 'New Block')), label: normalizeBlockLabel(metadataText(data.label, 'block')), content: data.content || '' };
@@ -358,11 +360,25 @@ export const googleDriveWorkspace = {
     },
     async updateBlock(block: BlockData) {
         const file = fileByBlockId.get(block.id); if (!file) throw new Error('Google Drive file not found; reload the workspace');
+        if (!block.revision || block.revision !== file.version) {
+            throw new Error(`“${block.title}” has a newer saved version in this workspace. Your draft remains in the editor; reload before saving it.`);
+        }
         const next = await updateTextFile(file, file.name, stringifyFrontmatter({ id: block.id, title: block.title, label: block.label }, block.content || ''));
         fileByBlockId.set(block.id, next);
         return { ...block, references: computeReferences(block.content || ''), revision: next.version, _fileMeta: { driveFileId: next.id, version: next.version, fileName: next.name } };
     },
-    async deleteBlock(id: string) { const file = fileByBlockId.get(id); if (file) await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}`, { method: 'DELETE' }); fileByBlockId.delete(id); },
+    async deleteBlock(id: string, baseRevision?: string) {
+        const file = fileByBlockId.get(id);
+        if (!file) throw new Error('Google Drive file not found; reload the workspace');
+        if (!baseRevision || baseRevision !== file.version) throw new Error('This note changed since it was loaded. Delete was cancelled.');
+        const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,version`)).json() as DriveFile;
+        if (!latest.version || latest.version !== baseRevision) throw new Error('This note changed in Google Drive. Delete was cancelled.');
+        // A trashed Drive file remains recoverable in Google Drive.
+        await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id`, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true })
+        });
+        fileByBlockId.delete(id);
+    },
     async loadSettings<T>(fallback: T): Promise<T> {
         const file = await findSettingsFile();
         settingsFile = file;

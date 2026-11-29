@@ -5,6 +5,7 @@ import { BackupRecovery } from './BackupRecovery';
 import { ManageAssets } from './ManageAssets';
 import { buildInfo } from '../lib/build-info';
 import { validateEditorSettings } from '../lib/settings-validation';
+import { useDialogFocus } from '../lib/use-dialog-focus';
 
 interface SettingsModalProps {
     isOpen: boolean;
@@ -70,9 +71,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     const dialogRef = useRef<HTMLDivElement>(null);
     const settingsFileRef = useRef<HTMLInputElement>(null);
     const viewerFolderRef = useRef<HTMLInputElement>(null);
-    const closeButtonRef = useRef<HTMLButtonElement>(null);
-    const onCloseRef = useRef(onClose);
-    onCloseRef.current = onClose;
+    useDialogFocus(dialogRef, isOpen, onClose, '[aria-label="Close settings"]');
     const [activeTab, setActiveTab] = useState<SettingsTab>('general');
     const [manageAssetsOpen, setManageAssetsOpen] = useState(false);
     const [localMacros, setLocalMacros] = useState<Array<{key: string, value: string}>>([]);
@@ -185,40 +184,6 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
             }
         }
     }, [isOpen, settings]);
-
-    useEffect(() => {
-        if (!isOpen) return;
-        const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        closeButtonRef.current?.focus();
-        const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.key === 'Escape') {
-                event.preventDefault();
-                onCloseRef.current();
-                return;
-            }
-            if (event.key !== 'Tab' || !dialogRef.current) return;
-
-            const focusable = Array.from(dialogRef.current.querySelectorAll(
-                'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-            )) as HTMLElement[];
-            const visibleFocusable = focusable.filter(element => element.offsetParent !== null);
-            if (visibleFocusable.length === 0) return;
-            const first = visibleFocusable[0];
-            const last = visibleFocusable[visibleFocusable.length - 1];
-            if (event.shiftKey && document.activeElement === first) {
-                event.preventDefault();
-                last.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-                event.preventDefault();
-                first.focus();
-            }
-        };
-        window.addEventListener('keydown', handleKeyDown);
-        return () => {
-            window.removeEventListener('keydown', handleKeyDown);
-            previouslyFocused?.focus();
-        };
-    }, [isOpen]);
 
     if (!isOpen) return null;
 
@@ -460,11 +425,11 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                 aria-modal="true"
                 aria-labelledby="editor-settings-title"
                 aria-describedby={validationErrors.length > 0 ? "settings-validation-errors" : undefined}
-                className="bg-surface rounded-xl shadow-xl w-full max-w-4xl h-[75vh] flex flex-col border border-outline overflow-hidden"
+                className="bg-surface rounded-xl shadow-xl w-full max-w-4xl h-[calc(100dvh-1rem)] sm:h-[75vh] flex flex-col border border-outline overflow-hidden"
             >
                 <div className="flex justify-between items-center p-4 border-b border-outline">
                     <h2 id="editor-settings-title" className="text-lg font-bold text-primary">Editor Settings</h2>
-                    <button ref={closeButtonRef} onClick={onClose} aria-label="Close settings" className="p-1 text-secondary hover:text-primary transition-colors">
+                    <button onClick={onClose} aria-label="Close settings" className="p-1 text-secondary hover:text-primary transition-colors">
                         <X size={20} aria-hidden="true" />
                     </button>
                 </div>
@@ -478,9 +443,20 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                     </div>
                 )}
                 
-                <div className="flex flex-1 overflow-hidden">
+                <div className="flex min-h-0 flex-1 flex-col sm:flex-row overflow-hidden">
+                    <div className="border-b border-outline bg-base/30 px-3 py-2 sm:hidden">
+                        <label htmlFor="settings-mobile-section" className="mb-1 block text-xs font-medium text-secondary">Settings section</label>
+                        <select
+                            id="settings-mobile-section"
+                            value={activeTab}
+                            onChange={event => setActiveTab(event.target.value as SettingsTab)}
+                            className="w-full rounded border border-outline bg-base px-3 py-2 text-sm text-primary"
+                        >
+                            {settingsTabs.map(tab => <option key={tab.id} value={tab.id}>{tab.label}</option>)}
+                        </select>
+                    </div>
                     {/* Left Sidebar */}
-                    <div role="tablist" aria-label="Settings sections" onKeyDown={handleTabKeyDown} className="w-48 md:w-64 border-r border-outline flex flex-col p-3 space-y-1 bg-base/30">
+                    <div role="tablist" aria-label="Settings sections" onKeyDown={handleTabKeyDown} className="hidden w-48 border-r border-outline bg-base/30 p-3 sm:flex sm:flex-col sm:space-y-1 md:w-64">
                         {settingsTabs.map(tab => (
                             <button
                                 key={tab.id}
@@ -498,7 +474,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                     </div>
 
                     {/* Right Content */}
-                    <div id="settings-active-panel" role="tabpanel" aria-labelledby={`settings-tab-${activeTab}`} className="flex-1 overflow-y-auto p-6 space-y-6">
+                    <div id="settings-active-panel" role="tabpanel" aria-label={settingsTabs.find(tab => tab.id === activeTab)?.label} aria-labelledby={`settings-tab-${activeTab}`} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3 space-y-6 sm:p-6">
                         {activeTab === 'macros' && (
                             <div className="max-w-2xl">
                                 <h3 className="text-base font-semibold text-primary mb-1">Math Macros</h3>

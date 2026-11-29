@@ -24,8 +24,25 @@ export function parseEmbeddedText(rawInput: string): Omit<EmbeddedLinkSyntax, "f
     return parseCore(rawInput);
 }
 
+let parsedLinkCache: { source: string; links: EmbeddedLinkSyntax[] } | undefined;
+const MAX_PARSED_LINK_CACHE_CHARS = 500_000;
+
+export function clearParsedLinkCache() {
+    parsedLinkCache = undefined;
+}
+
 export function parseEmbeddedLinks(documentText: string): EmbeddedLinkSyntax[] {
-    return parseLinksCore(documentText);
+    if (parsedLinkCache?.source === documentText) {
+        // Callers retain the original mutable-array API. Occurrence IDs are
+        // assigned by each editor, never shared through this source cache.
+        return parsedLinkCache.links.map(link => ({ ...link }));
+    }
+    const links = parseLinksCore(documentText);
+    // Reuse consecutive consumers of one document (editor parsing then derived
+    // references), without retaining a working set of different note bodies.
+    parsedLinkCache = documentText.length <= MAX_PARSED_LINK_CACHE_CHARS && links.length <= 2048
+        ? { source: documentText, links: links.map(link => ({ ...link })) } : undefined;
+    return links;
 }
 
 export function resolveEmbeddedLabel(parsed: Pick<EmbeddedLinkSyntax, "label" | "relative">, parentLabel: string): string {

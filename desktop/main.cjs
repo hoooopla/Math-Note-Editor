@@ -5,6 +5,7 @@ const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const { editorContextMenuTemplate } = require('./editor-context-menu.cjs');
+const { AUTH_HEADER, createLocalSession, localRequestHeaders } = require('./local-server-session.cjs');
 
 // Stress runs must not replace the installed app's remembered workspace.
 // Both paths are supplied by the test harness and live in its temporary root.
@@ -19,6 +20,7 @@ if (process.env.MATH_NOTE_STRESS_USER_DATA) {
 
 let mainWindow = null;
 let serverProcess = null;
+let activeServer = null;
 let activeWorkspace = null;
 let nextFlushRequestId = 1;
 let quitStarted = false;
@@ -185,11 +187,11 @@ function runtimePaths() {
   };
 }
 
-function waitForServer(port, timeoutMs = 15000) {
+function waitForServer(port, token, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     const check = () => {
-      const request = http.get(`http://127.0.0.1:${port}/api/runtime`, response => {
+      const request = http.get(`http://127.0.0.1:${port}/api/runtime`, { headers: { [AUTH_HEADER]: token } }, response => {
         response.resume();
         if (response.statusCode === 200) resolve();
         else retry();
@@ -208,6 +210,7 @@ function waitForServer(port, timeoutMs = 15000) {
 async function startServer(workspace) {
   activeWorkspace = path.resolve(workspace);
   const port = await availablePort();
+  const session = createLocalSession(port);
   const paths = runtimePaths();
   serverProcess = spawn(process.execPath, [paths.server, '--production', '--port', String(port)], {
     env: {
@@ -215,17 +218,23 @@ async function startServer(workspace) {
       HOST: '127.0.0.1',
       ELECTRON_RUN_AS_NODE: '1',
       MATH_NOTE_DESKTOP: 'true',
+      MATH_NOTE_DESKTOP_TOKEN: session.token,
       MATH_NOTE_WORKSPACE: workspace,
       MATH_NOTE_DIST_DIR: paths.web
     },
     stdio: app.isPackaged ? 'ignore' : 'inherit'
   });
-  serverProcess.once('exit', () => { serverProcess = null; });
-  await waitForServer(port);
+  const child = serverProcess;
+  serverProcess.once('exit', () => {
+    if (serverProcess === child) { serverProcess = null; activeServer = null; }
+  });
+  await waitForServer(port, session.token);
+  activeServer = session;
   return port;
 }
 
 function stopServer() {
+  activeServer = null;
   if (serverProcess && !serverProcess.killed) serverProcess.kill();
   serverProcess = null;
 }
@@ -250,6 +259,7 @@ async function chooseAndOpenWorkspace() {
   saveWorkspace(result.filePaths[0]);
   stopServer();
   const port = await startServer(result.filePaths[0]);
+  await clearDesktopWebCache();
   await mainWindow.loadURL(`http://127.0.0.1:${port}`);
   return true;
 }
@@ -319,6 +329,14 @@ async function routeUndoRedo(direction) {
   sendNoteCommand(direction);
 }
 
+async function clearDesktopWebCache() {
+  // Keep localStorage/IndexedDB recovery drafts and user preferences. Desktop
+  // loads its bundled files directly, so a PWA worker must not bypass auth.
+  await mainWindow.webContents.session.clearStorageData({
+    origin: activeServer.origin, storages: ['serviceworkers', 'cachestorage']
+  });
+}
+
 async function createWindow() {
   const workspace = await selectWorkspace();
   if (!workspace) {
@@ -339,6 +357,12 @@ async function createWindow() {
       preload: path.join(__dirname, 'preload.cjs')
     }
   });
+  mainWindow.webContents.session.webRequest.onBeforeSendHeaders(
+    { urls: ['http://*/*', 'https://*/*'] },
+    (details, callback) => callback({ requestHeaders: localRequestHeaders(details, activeServer,
+      mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : undefined) })
+  );
+  await clearDesktopWebCache();
   installMenu();
   mainWindow.webContents.on('context-menu', async (_event, params) => {
     let selectedSpelling = null;
@@ -366,8 +390,6 @@ async function createWindow() {
     const template = editorContextMenuTemplate(params, mainWindow.webContents, selectedSpelling, workspaceHistory);
     if (template.length) Menu.buildFromTemplate(template).popup({ window: mainWindow });
   });
-  await mainWindow.loadURL(`http://127.0.0.1:${port}`);
-  const appOrigin = `http://127.0.0.1:${port}`;
   const openExternal = url => {
     try {
       const parsed = new URL(url);
@@ -382,11 +404,16 @@ async function createWindow() {
   });
   mainWindow.webContents.on('will-navigate', (event, url) => {
     try {
-      if (new URL(url).origin === appOrigin) return;
+      if (new URL(url).origin === activeServer?.origin) return;
     } catch {}
     event.preventDefault();
     openExternal(url);
   });
+  mainWindow.webContents.on('will-redirect', (event, url) => {
+    try { if (new URL(url).origin === activeServer?.origin) return; } catch {}
+    event.preventDefault();
+  });
+  await mainWindow.loadURL(`http://127.0.0.1:${port}`);
   mainWindow.on('close', event => {
     if (allowQuit) return;
     event.preventDefault();

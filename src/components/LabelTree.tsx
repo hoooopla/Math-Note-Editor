@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { getOrderedBlocks, useStore } from '../store';
 import { ChevronRight, ChevronDown, GitBranch, X } from 'lucide-react';
 import { splitPath } from '../lib/utils/path';
 import { normalizeBlockLabel, validateBlockLabel } from '../lib/label-policy';
 import { SafeRelabelModal } from './SafeRelabelModal';
+import { useDialogFocus } from '../lib/use-dialog-focus';
 
 type TreeNode = {
     name: string;
@@ -30,6 +31,8 @@ export function SidebarTree({
     const [destination, setDestination] = useState('');
     const [editError, setEditError] = useState<string | null>(null);
     const [pendingRelabel, setPendingRelabel] = useState<{ oldPrefix: string, newPrefix: string } | null>(null);
+    const pathDialogRef = useRef<HTMLDivElement>(null);
+    useDialogFocus(pathDialogRef, !!editingPath, () => setEditingPath(null), '#tree-destination-path');
 
     const tree = useMemo(() => {
         const root: TreeNode = { name: 'root', children: {} };
@@ -138,12 +141,12 @@ export function SidebarTree({
             <div className="flex-1 p-2 overflow-y-auto hidden-scrollbar">
                 {(Object.values(tree.children) as TreeNode[]).map(child => renderNode(child, child.name, 0))}
             </div>
-            {editingPath && <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-labelledby="tree-path-editor-title">
+            {editingPath && <div ref={pathDialogRef} className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-labelledby="tree-path-editor-title">
                 <div className="w-[min(92vw,520px)] rounded-xl border border-outline bg-surface p-5 shadow-2xl" onClick={event => event.stopPropagation()}>
                     <div className="flex items-start justify-between"><div><div className="text-xs font-semibold uppercase tracking-widest text-accent">Tree transformation</div><h2 id="tree-path-editor-title" className="mt-1 text-lg font-semibold">Choose the new subtree path</h2></div><button aria-label="Close path editor" className="rounded p-1 text-secondary hover:bg-outline" onClick={() => setEditingPath(null)}><X size={18}/></button></div>
                     <div className="mt-4 text-xs text-secondary">Current path</div><div className="mt-1 break-all rounded border border-outline bg-base px-3 py-2 font-mono text-sm">{editingPath}</div>
                     <label className="mt-4 block text-xs text-secondary" htmlFor="tree-destination-path">New path</label>
-                    <input id="tree-destination-path" autoFocus value={destination} onChange={event => { setDestination(event.target.value); setEditError(null); }} onKeyDown={event => { if (event.key === 'Enter') reviewTransformation(); if (event.key === 'Escape') setEditingPath(null); }} className="mt-1 w-full rounded border border-outline bg-base px-3 py-2 font-mono text-sm outline-none focus:border-accent" />
+                    <input id="tree-destination-path" value={destination} onChange={event => { setDestination(event.target.value); setEditError(null); }} onKeyDown={event => { if (event.key === 'Enter') reviewTransformation(); }} className="mt-1 w-full rounded border border-outline bg-base px-3 py-2 font-mono text-sm outline-none focus:border-accent" />
                     {!nodeForPath(tree, editingPath)?.blockId && <div className="mt-3 rounded border border-accent/20 bg-accent/5 px-3 py-2 text-xs text-secondary">This is an inferred node with no block. Its descendant block paths will be transformed; no block will be created or deleted.</div>}
                     {editError && <div className="mt-3 text-sm text-red-400">{editError}</div>}
                     <div className="mt-5 flex justify-end gap-2"><button className="rounded border border-outline px-4 py-2 text-sm hover:bg-outline" onClick={() => setEditingPath(null)}>Cancel</button><button className="rounded bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent/80" onClick={reviewTransformation}>Review transformation</button></div>

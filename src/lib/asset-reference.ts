@@ -167,6 +167,7 @@ export function scanImageSourceSpans(text: string): ImageSourceSpan[] {
             codeRanges.push({ from: node.from, to: node.to });
             return false;
         }
+        return undefined;
     } });
     for (let index = 0; index < text.length; index++) {
         const image = text[index] === '<' ? htmlImageAt(text, index)

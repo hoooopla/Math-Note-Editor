@@ -851,6 +851,7 @@ class EmbeddedBlockWidget extends WidgetType {
         public keyboardSelectionEdge?: "before" | "after",
         public renderPart: "full" | "title" | "body" = "full",
         public occurrenceId: number = 0,
+        public isDeleteSelected: boolean = false,
         existingStateRef?: { pos: number, length: number }
     ) {
         super();
@@ -871,6 +872,7 @@ class EmbeddedBlockWidget extends WidgetType {
                this.isAtStartOfLine === other.isAtStartOfLine &&
                this.isKeyboardSelected === other.isKeyboardSelected &&
                this.keyboardSelectionEdge === other.keyboardSelectionEdge &&
+               this.isDeleteSelected === other.isDeleteSelected &&
                this.renderPart === other.renderPart &&
                this.occurrenceId === other.occurrenceId;
     }
@@ -934,6 +936,7 @@ class EmbeddedBlockWidget extends WidgetType {
                 isAtStartOfLine={this.isAtStartOfLine}
                 isKeyboardSelected={this.isKeyboardSelected}
                 keyboardSelectionEdge={this.keyboardSelectionEdge}
+                isDeleteSelected={this.isDeleteSelected}
                 renderPart={this.renderPart}
                 onRendererReady={() => this.finishRenderedDOM(dom, view)}
                 toggleOpen={(e?: React.MouseEvent) => {
@@ -1023,6 +1026,7 @@ class EmbeddedBlockWidget extends WidgetType {
                     isAtStartOfLine={this.isAtStartOfLine}
                     isKeyboardSelected={this.isKeyboardSelected}
                     keyboardSelectionEdge={this.keyboardSelectionEdge}
+                    isDeleteSelected={this.isDeleteSelected}
                     renderPart={this.renderPart}
                     onRendererReady={() => this.finishRenderedDOM(dom, view)}
                     toggleOpen={(e?: React.MouseEvent) => {
@@ -1217,7 +1221,8 @@ function buildEmbeddedDecorations(state: import("@codemirror/state").EditorState
                 isKeyboardSelected,
                 isKeyboardSelected ? objectSelection?.edge : undefined,
                 renderPart,
-                link.occurrenceId
+                link.occurrenceId,
+                isKeyboardSelected && objectSelection?.deleteArmed === true
             );
 
             decos.push({
@@ -2694,21 +2699,30 @@ export const embedKeymap: KeyBinding[] = [
     {
         key: "Backspace",
         run: (view) => {
-            if (!view.hasFocus || !view.state.selection.main.empty || completionStatus(view.state) === "active") return false;
-            const link = openInlineLinkAtSuffixStart(view);
+            if (view.state.readOnly || !view.hasFocus || view.state.selection.ranges.length !== 1 ||
+                !view.state.selection.main.empty || completionStatus(view.state) === "active") return false;
+            const link = interactiveEmbeddedLinks(view.state).find(candidate => candidate.to === view.state.selection.main.head);
+            if (!link || isRawEmbeddedSourceVisible(view.state, link)) return false;
+            const target = resolveEmbeddedLabel(link, view.state.facet(parentLabelFacet));
+            if (!useStore.getState().blockIdByLabel[target]) return false;
             const objectSelection = view.state.field(embeddedObjectSelectionField, false);
-            if (link && !objectSelection) {
-                selectOpenTitleEnd(view, link);
-                return true;
-            }
-            if (link && objectSelection?.from === link.from && objectSelection.edge === "after") {
+            if (objectSelection?.from === link.from && objectSelection.to === link.to &&
+                objectSelection.edge === "after" && objectSelection.deleteArmed) {
                 view.dispatch({
-                    selection: EditorSelection.cursor(Math.max(link.from, link.to - 2)),
-                    effects: [setEditorFocus.of(true), setEmbeddedObjectSelection.of(null)]
+                    changes: { from: link.from, to: link.to },
+                    selection: EditorSelection.cursor(link.from),
+                    effects: [setEditorFocus.of(true), setEmbeddedObjectSelection.of(null)],
+                    userEvent: "delete.backward"
                 });
                 return true;
             }
-            return false;
+            view.dispatch({
+                selection: EditorSelection.cursor(link.to, -1),
+                effects: [setEditorFocus.of(true), setEmbeddedObjectSelection.of({
+                    from: link.from, to: link.to, edge: "after", deleteArmed: true
+                }), EditorView.announce.of('Reference selected. Press Backspace again to remove the reference. The note itself will be kept.')]
+            });
+            return true;
         }
     },
     {

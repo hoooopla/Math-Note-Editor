@@ -105,6 +105,23 @@ test('a failed undo retains the edit and can be retried', async ({ page, request
     await expect.poll(async () => (await readNote(request, note.id)).content).toBe('saved body');
 });
 
+test('undo waits for an in-flight save and uses its acknowledged revision', async ({ page, request }) => {
+    const note = await createNote(request, unique('undo-inflight'), 'original body', 'In-flight undo note');
+    await openApp(page);
+    const editor = await openNote(page, note.label);
+    await page.route(`**/api/blocks/${note.id}`, async route => {
+        if (route.request().method() === 'PUT' && route.request().postDataJSON()?.content === 'edited body') {
+            await new Promise(resolve => setTimeout(resolve, 450));
+        }
+        await route.continue();
+    });
+    await editor.fill('edited body');
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect.poll(async () => (await readNote(request, note.id)).content).toBe('original body');
+    await expect(editor).toContainText('original body');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
 test('a new edit after undo clears the old redo branch', async ({ page, request }) => {
     const note = await createNote(request, unique('redo-branch'), 'original', 'Redo branch note');
     await openApp(page);

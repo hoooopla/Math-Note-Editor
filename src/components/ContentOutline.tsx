@@ -1,9 +1,10 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { EditorView } from '@codemirror/view';
 import { foldedRanges } from '@codemirror/language';
 import { ChevronDown, ChevronRight, Loader2, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { useStore } from '../store';
 import { buildContentOutline, OutlineNode } from '../lib/content-outline';
+import { cachedBody, getBodyCacheVersion, readIndexedBody, subscribeBodyCache } from '../lib/content-find';
 import { parseEmbeddedLinks } from '../lib/embedded-link-syntax';
 import { MathTitle } from './MathTitle';
 import { unfoldHeadingAncestors } from '../lib/editor/heading-fold';
@@ -89,21 +90,41 @@ async function navigate(rootId: string, node: OutlineNode): Promise<boolean> {
     return true;
 }
 
-export function ContentOutline({ rootId, onClose }: { rootId: string; onClose: () => void }) {
+export function ContentOutline({ rootId, isOpen, onClose }: { rootId: string; isOpen: boolean; onClose: () => void }) {
     const blocksById = useStore(state => state.blocksById);
     const idsByLabel = useStore(state => state.blockIdByLabel);
-    const nodes = useMemo(() => buildContentOutline(rootId, blocksById, idsByLabel), [rootId, blocksById, idsByLabel]);
+    const workspaceRevision = useStore(state => state.workspaceRevision);
+    // Embedded keys enter this set when their outline branch is expanded.
+    // Open links are added one layer at a time by the effect below.
+    const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+    const cacheVersion = useSyncExternalStore(subscribeBodyCache, getBodyCacheVersion, getBodyCacheVersion);
+    const nodes = useMemo(() => isOpen ? buildContentOutline(rootId, blocksById, idsByLabel, cachedBody,
+        key => collapsed.has(key)) : [], [isOpen, rootId, blocksById, idsByLabel, cacheVersion, collapsed]);
     const visibleNodes = () => {
         const visible = new Set<string>();
         const collect = (items: OutlineNode[]) => items.forEach(node => {
-            if (node.kind !== 'heading' && parseEmbeddedLinks(blocksById[node.blockId]?.content || '')
+            if (node.kind !== 'heading' && parseEmbeddedLinks(blocksById[node.blockId]?.content ?? cachedBody(node.blockId) ?? '')
                 .some(link => link.from === node.from && link.open)) visible.add(node.key);
             collect(node.children);
         });
         collect(nodes);
         return visible;
     };
-    const [collapsed, setCollapsed] = useState<Set<string>>(visibleNodes);
+    const knownNodeKeys = useRef<Set<string>>(new Set());
+    useEffect(() => {
+        if (!isOpen) return;
+        const currentKeys = new Set<string>();
+        const newlyOpen = new Set<string>();
+        const openKeys = visibleNodes();
+        const collect = (items: OutlineNode[]) => items.forEach(node => {
+            currentKeys.add(node.key);
+            if (openKeys.has(node.key) && !knownNodeKeys.current.has(node.key)) newlyOpen.add(node.key);
+            collect(node.children);
+        });
+        collect(nodes);
+        knownNodeKeys.current = currentKeys;
+        if (newlyOpen.size) setCollapsed(previous => new Set([...previous, ...newlyOpen]));
+    }, [isOpen, nodes]);
     const [filterOpen, setFilterOpen] = useState(false);
     const [filters, setFilters] = useState({ heading: true, standout: true, inlineOpen: false, inlineClosed: false });
     const hiddenFilters = Object.values(filters).filter(enabled => !enabled).length;
@@ -111,6 +132,12 @@ export function ContentOutline({ rootId, onClose }: { rootId: string; onClose: (
     const [error, setError] = useState('');
     const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set());
     const [failedKeys, setFailedKeys] = useState<Set<string>>(new Set());
+    const [announcement, setAnnouncement] = useState('');
+    const [focusedKey, setFocusedKey] = useState<string | null>(null);
+    const treeRef = useRef<HTMLElement>(null);
+    const rowRefs = useRef(new Map<string, HTMLDivElement>());
+    const treeHadFocus = useRef(false);
+    const instructionsId = useId();
 
     const collapseAll = () => {
         const allCollapsed = new Set<string>();
@@ -128,19 +155,34 @@ export function ContentOutline({ rootId, onClose }: { rootId: string; onClose: (
 
     const loadNode = (node: OutlineNode) => {
         if (loadingKeys.has(node.key)) return;
-        const target = parseEmbeddedLinks(blocksById[node.blockId]?.content || '').find(link => link.from === node.from);
+        const target = parseEmbeddedLinks(blocksById[node.blockId]?.content ?? cachedBody(node.blockId) ?? '').find(link => link.from === node.from);
         const label = target && (target.relative ? `${blocksById[node.blockId].label}${target.label}` : target.label);
         const id = label && idsByLabel[label];
         if (!id) return;
         setFailedKeys(current => { const next = new Set(current); next.delete(node.key); return next; });
         setLoadingKeys(current => new Set(current).add(node.key));
-        void useStore.getState().loadBlockContent(id).then(() => {
+        setAnnouncement(`Loading sections for ${node.title}.`);
+        void readIndexedBody(id, workspaceRevision).then(content => {
+            if (content === null) throw new Error('The note source could not be loaded.');
+            setAnnouncement(`Sections loaded for ${node.title}.`);
             setLoadingKeys(current => { const next = new Set(current); next.delete(node.key); return next; });
         }).catch(() => {
             setLoadingKeys(current => { const next = new Set(current); next.delete(node.key); return next; });
             setFailedKeys(current => new Set(current).add(node.key));
+            setAnnouncement(`Could not load sections for ${node.title}. Press Right arrow to retry.`);
         });
     };
+    useEffect(() => {
+        if (!isOpen) return;
+        const visit = (items: OutlineNode[]) => items.forEach(node => {
+            if (node.kind !== 'heading' && collapsed.has(node.key) && node.unloaded && !loadingKeys.has(node.key) && !failedKeys.has(node.key)) loadNode(node);
+            visit(node.children);
+        });
+        visit(nodes);
+    // Loading state and cache updates trigger their own renders. The tree and
+    // expansion keys determine which sources are eligible for this layer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isOpen, nodes, collapsed]);
     const toggle = (node: OutlineNode) => {
         const willExpand = node.kind === 'heading' ? collapsed.has(node.key) : !collapsed.has(node.key);
         setCollapsed(current => {
@@ -150,24 +192,117 @@ export function ContentOutline({ rootId, onClose }: { rootId: string; onClose: (
         });
         if (willExpand && node.unloaded) loadNode(node);
     };
-    const render = (items: OutlineNode[], depth = 0): ReactNode => items.map(node => {
-        const hasChildren = !!node.children.length || node.unloaded;
-        const isCollapsed = collapsed.has(node.key) !== (node.kind !== 'heading');
-        const isOpen = node.kind !== 'heading' && parseEmbeddedLinks(blocksById[node.blockId]?.content || '').some(link => link.from === node.from && link.open);
-        const shown = node.kind === 'heading' ? filters.heading : node.kind === 'standout' ? filters.standout : isOpen ? filters.inlineOpen : filters.inlineClosed;
-        if (!shown) return node.kind === 'heading' || isOpen ? <div key={node.key}>{render(node.children, depth)}</div> : null;
-        return <div key={node.key} role="treeitem" aria-expanded={hasChildren ? !isCollapsed : undefined}>
-            <div className={`flex items-center min-w-0 rounded-md text-sm hover:bg-accent/10 ${selected === node.key ? 'bg-accent/15 text-accent' : 'text-primary'}`} style={{ paddingLeft: `${Math.min(depth, 12) * 12 + 6}px` }}>
-                {hasChildren ? <button type="button" aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${node.title}`} onClick={() => toggle(node)} className="p-1 rounded hover:bg-accent/20 shrink-0">{isCollapsed ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}</button>
+    // Project the same filtered, expanded hierarchy for rendering and keyboard
+    // movement. Hidden title types promote their children just as before.
+    type Row = { node: OutlineNode; parent: string | null; depth: number; expanded: boolean; hasChildren: boolean; children: Row[] };
+    const navigation = useMemo(() => {
+        const rows: Row[] = [];
+        const byKey = new Map<string, Row>();
+        const project = (items: OutlineNode[], parent: string | null, depth: number): Row[] => items.flatMap(node => {
+            const embeddedOpen = node.kind !== 'heading' && parseEmbeddedLinks(blocksById[node.blockId]?.content ?? cachedBody(node.blockId) ?? '')
+                .some(link => link.from === node.from && link.open);
+            const shown = node.kind === 'heading' ? filters.heading : node.kind === 'standout' ? filters.standout
+                : embeddedOpen ? filters.inlineOpen : filters.inlineClosed;
+            if (!shown) return node.kind === 'heading' || embeddedOpen ? project(node.children, parent, depth) : [];
+            const expanded = collapsed.has(node.key) === (node.kind !== 'heading');
+            const row: Row = { node, parent, depth, expanded, hasChildren: !!node.children.length || !!node.unloaded || !!node.expandable, children: [] };
+            rows.push(row);
+            byKey.set(node.key, row);
+            if (expanded) row.children = project(node.children, node.key, depth + 1);
+            return [row];
+        });
+        const roots = project(nodes, null, 0);
+        return { rows, byKey, roots };
+    }, [nodes, blocksById, collapsed, filters]);
+    const previousNavigation = useRef(navigation);
+    // Retain a surviving ancestor before falling back to the nearest row. Merely
+    // loading more children must never advance focus into those children.
+    let tabStop = focusedKey && navigation.byKey.has(focusedKey) ? focusedKey : null;
+    let previousRow = focusedKey ? previousNavigation.current.byKey.get(focusedKey) : undefined;
+    while (!tabStop && previousRow?.parent) {
+        if (navigation.byKey.has(previousRow.parent)) tabStop = previousRow.parent;
+        previousRow = previousNavigation.current.byKey.get(previousRow.parent);
+    }
+    if (!tabStop && navigation.rows.length) {
+        const oldIndex = previousNavigation.current.rows.findIndex(row => row.node.key === focusedKey);
+        tabStop = navigation.rows[Math.max(0, Math.min(oldIndex, navigation.rows.length - 1))].node.key;
+    }
+    const focusRow = (key: string) => {
+        setFocusedKey(key);
+        const row = rowRefs.current.get(key);
+        if (row === document.activeElement) row.querySelector('[data-outline-row]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        else row?.focus({ preventScroll: true });
+    };
+    useLayoutEffect(() => {
+        if (!isOpen) return;
+        previousNavigation.current = navigation;
+        // Filtering can remount the same key under a different parent. In that
+        // case the key survives but the focused DOM element does not.
+        const needsRepair = focusedKey !== tabStop || document.activeElement === treeRef.current || document.activeElement === document.body;
+        if (focusedKey !== tabStop) setFocusedKey(tabStop);
+        if (!treeHadFocus.current || !needsRepair) return;
+        // A toolbar/filter control may have deliberately taken focus. Only
+        // repair actual tree focus, or focus lost when its row was removed.
+        if (document.activeElement !== document.body && !treeRef.current?.contains(document.activeElement)) return;
+        if (tabStop) rowRefs.current.get(tabStop)?.focus({ preventScroll: true });
+        else treeRef.current?.focus({ preventScroll: true });
+    }, [isOpen, navigation, focusedKey, tabStop]);
+
+    const reveal = (node: OutlineNode) => {
+        setSelected(node.key);
+        setError('');
+        void navigate(rootId, node).then(ok => { if (!ok) setError('Could not reveal this section.'); })
+            .catch(() => setError('Could not reveal this section.'));
+    };
+    const onTreeKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+        const element = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>('[data-outline-key]') : null;
+        const row = element && navigation.byKey.get(element.dataset.outlineKey!);
+        if (!row) return;
+        // Nested buttons remain available to pointer and assistive-technology
+        // activation, but are not additional stops in the tree's Tab sequence.
+        if (event.target instanceof HTMLButtonElement && (event.key === 'Enter' || event.key === ' ')) return;
+        const index = navigation.rows.indexOf(row);
+        let destination: Row | undefined;
+        switch (event.key) {
+            case 'ArrowDown': destination = navigation.rows[index + 1]; break;
+            case 'ArrowUp': destination = navigation.rows[index - 1]; break;
+            case 'Home': destination = navigation.rows[0]; break;
+            case 'End': destination = navigation.rows.at(-1); break;
+            case 'ArrowRight':
+                if (row.hasChildren && !row.expanded) toggle(row.node);
+                else if (row.node.unloaded && failedKeys.has(row.node.key)) loadNode(row.node);
+                else destination = row.children[0];
+                break;
+            case 'ArrowLeft':
+                if (row.hasChildren && row.expanded) toggle(row.node);
+                else if (row.parent) destination = navigation.byKey.get(row.parent);
+                break;
+            case 'Enter': case ' ': reveal(row.node); break;
+            default: return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        focusRow(destination?.node.key ?? row.node.key);
+    };
+    const render = (items: Row[]): ReactNode => items.map((row, index) => {
+        const { node, hasChildren, expanded, depth } = row;
+        return <div key={node.key} role="treeitem" aria-label={node.title}
+            ref={element => { if (element) rowRefs.current.set(node.key, element); else rowRefs.current.delete(node.key); }}
+            data-outline-key={node.key} tabIndex={tabStop === node.key ? 0 : -1} className="outline-treeitem"
+            aria-selected={selected === node.key} aria-level={depth + 1} aria-posinset={index + 1} aria-setsize={items.length}
+            aria-expanded={hasChildren ? expanded : undefined} aria-busy={loadingKeys.has(node.key) || undefined}>
+            <div data-outline-row="true" className={`flex items-center min-w-0 rounded-md text-sm hover:bg-accent/10 ${selected === node.key ? 'bg-accent/15 text-accent' : 'text-primary'}`} style={{ paddingLeft: `${Math.min(depth, 12) * 12 + 6}px` }}>
+                {hasChildren ? <button type="button" tabIndex={-1} aria-label={`${expanded ? 'Collapse' : 'Expand'} ${node.title}`} onClick={() => { focusRow(node.key); toggle(node); }} className="p-1 rounded hover:bg-accent/20 shrink-0">{expanded ? <ChevronDown size={14}/> : <ChevronRight size={14}/>}</button>
                     : <span className="w-[22px] shrink-0"/>}
-                <button type="button" className={`min-w-0 flex-1 py-1.5 pr-2 text-left truncate ${node.kind === 'heading' ? 'font-medium' : 'text-secondary'}`}
-                    title={node.title} onClick={() => { setSelected(node.key); setError(''); void navigate(rootId, node).then(ok => { if (!ok) setError('Could not reveal this section.'); }).catch(() => setError('Could not reveal this section.')); }}>
+                <button type="button" tabIndex={-1} className={`min-w-0 flex-1 py-1.5 pr-2 text-left truncate ${node.kind === 'heading' ? 'font-medium' : 'text-secondary'}`}
+                    title={node.title} onClick={() => { focusRow(node.key); reveal(node); }}>
                     <MathTitle text={node.title}/>
                 </button>
                 {loadingKeys.has(node.key) && <Loader2 size={14} className="mr-2 shrink-0 animate-spin text-secondary" aria-label={`Loading ${node.title}`}/>}
-                {failedKeys.has(node.key) && <button type="button" onClick={() => loadNode(node)} aria-label={`Retry loading ${node.title}`} title="Could not load sections. Retry" className="mr-1 rounded p-1 text-red-400 hover:bg-surface"><RotateCcw size={14}/></button>}
+                {failedKeys.has(node.key) && <button type="button" tabIndex={-1} onClick={() => { focusRow(node.key); loadNode(node); }} aria-label={`Retry loading ${node.title}`} title="Could not load sections. Retry" className="mr-1 rounded p-1 text-red-400 hover:bg-surface"><RotateCcw size={14}/></button>}
             </div>
-            {hasChildren && !isCollapsed && <div role="group">{node.unloaded && <span className="block min-h-6 pl-9 text-xs text-secondary">{loadingKeys.has(node.key) ? '' : failedKeys.has(node.key) ? 'Could not load sections' : 'Expand to load sections'}</span>}{render(node.children, depth + 1)}</div>}
+            {hasChildren && expanded && <div role="group">{node.unloaded && <span className="block min-h-6 pl-9 text-xs text-secondary">{loadingKeys.has(node.key) ? '' : failedKeys.has(node.key) ? 'Could not load sections' : 'Expand to load sections'}</span>}{render(row.children)}</div>}
         </div>;
     });
 
@@ -186,8 +321,19 @@ export function ContentOutline({ rootId, onClose }: { rootId: string; onClose: (
             <label className="flex items-center gap-2 rounded px-1 py-1 pl-4 hover:bg-accent/10"><input type="checkbox" checked={filters.inlineClosed} onChange={event => setFilters(current => ({ ...current, inlineClosed: event.target.checked }))}/>Closed</label>
         </div>}
         </div>
-        <nav className="overflow-y-auto flex-1 px-2 py-2" role="tree" aria-label="Sections in reading order">
-            {nodes.length ? render(nodes) : <p className="px-2 py-3 text-xs text-secondary">No headings or standout titles yet.</p>}
+        <p id={instructionsId} className="sr-only">Use Up and Down to move between sections, Right and Left to expand or collapse, Home and End to reach the first or last section, and Enter to reveal it in the note. Tab leaves the outline tree. Press Right to retry a failed branch.</p>
+        <p role="status" aria-atomic="true" className="sr-only">{announcement}</p>
+        <nav ref={treeRef} className="overflow-y-auto flex-1 px-2 py-2" role="tree" aria-label="Sections in reading order"
+            aria-describedby={instructionsId} tabIndex={navigation.rows.length ? -1 : 0} onKeyDown={onTreeKeyDown}
+            onFocusCapture={event => {
+                treeHadFocus.current = true;
+                const item = (event.target as HTMLElement).closest<HTMLElement>('[data-outline-key]');
+                if (item) {
+                    setFocusedKey(item.dataset.outlineKey!);
+                    item.querySelector('[data-outline-row]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                }
+            }} onBlurCapture={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) treeHadFocus.current = false; }}>
+            {navigation.roots.length ? render(navigation.roots) : <p className="px-2 py-3 text-xs text-secondary">No headings or standout titles yet.</p>}
             {error && <p role="alert" className="px-2 py-2 text-xs text-red-400">{error}</p>}
         </nav>
     </aside>;

@@ -17,6 +17,9 @@ export function mathRenderDiagnostic(
 ): MathRenderDiagnostic {
     if (engine === 'tikz') {
         const detail = error instanceof Error ? error.message : String(error);
+        if (/^(Unsupported TikZ library:|Use one complete|Diagram source is too large|The bundled renderer cannot preserve)/.test(detail)) return {
+            title: 'Diagram could not compile', message: detail
+        };
         if (/timed out/i.test(detail)) return {
             title: 'Diagram timed out',
             message: 'Rendering took too long. Check for a complex or incomplete diagram.'

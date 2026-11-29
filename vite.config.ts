@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'path';
-import {defineConfig, loadEnv, type Plugin} from 'vite';
+import {defineConfig, loadEnv, searchForWorkspaceRoot, type Plugin} from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 import { visualizer } from 'rollup-plugin-visualizer';
 
@@ -126,7 +126,7 @@ export default defineConfig(({mode}) => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,json}'],
-          // The diagram engine is large and loaded only when a tikzcd is
+          // The diagram engine is large and loaded only when a TikZ diagram is
           // visible. Cache it on first use instead of adding 7 MB to every
           // PWA installation.
           globIgnores: ['**/vendor/tikzjax.js'],
@@ -188,6 +188,9 @@ export default defineConfig(({mode}) => {
       }
     },
     server: {
+      // Linked node_modules in a worktree resolves outside the checkout.
+      // Permit that dependency directory so KaTeX fonts use their real metrics.
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()), fs.realpathSync(path.resolve(__dirname, 'node_modules'))] },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // File watching is disabled for workspace data to avoid reloads during saves.
       watch: { ignored: ['**/blocks/**', '**/macros.json', '**/.playwright-results/**', '**/dist/**', '**/desktop-server/**', '**/dev-dist/**'] },

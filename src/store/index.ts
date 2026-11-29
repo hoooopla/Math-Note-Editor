@@ -7,11 +7,15 @@ import { SafeRelabelPlan } from '../lib/safe-relabel';
 import { AssetMovePlan } from '../lib/safe-asset-move';
 import { DuplicateLabelIssue, findDuplicateLabelIssues } from '../lib/workspace-validation';
 import { resetEmbeddedEditorLifecycle } from '../lib/embedded-editor-lifecycle';
-import { resetEmbeddedPrefetchWorkspace } from '../lib/embedded-prefetch';
+import { configureEmbeddedPrefetch, resetEmbeddedPrefetchWorkspace } from '../lib/embedded-prefetch';
+import { invalidateIndexedBodies, resetContentFindCache } from '../lib/content-find';
+import { clearContentOutlineCache } from '../lib/content-outline';
+import { clearParsedLinkCache } from '../lib/embedded-link-syntax';
 import { invalidateImageAsset, resetImageResourceWorkspace } from '../lib/editor/image-resources';
 import { normalizeEditorSettings, validateEditorSettings } from '../lib/settings-validation';
 import { googleDriveWorkspace } from '../lib/google-drive-workspace';
 import { discardRecoveryDraft, getLocalRecoveryDraft, loadRecoveryDrafts, saveRecoveryDraft, type RecoveryDraft, type RecoveryWorkspace } from '../lib/draft-recovery';
+import { continuousEditorEdits, readHistorySelection, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelectionRestore } from '../lib/editor-history-selection';
 
 export interface BlockData {
   id: string;
@@ -47,8 +51,8 @@ interface ImageUploadParams {
 
 type HistoryDirection = 'undo' | 'redo';
 type HistoryEntry =
-  | { kind: 'edit'; id: string; field: 'content' | 'title'; before: string; after: string; title: string; ownerTab: string | null; at: number }
-  | { kind: 'create'; block: BlockData; index: number; linkedEdit?: { id: string; before: string; after: string }; title: string; ownerTab: string | null; at: number }
+  | { kind: 'edit'; id: string; field: 'content' | 'title'; before: string; after: string; title: string; ownerTab: string | null; at: number; editor?: HistoryEditorEdit }
+  | { kind: 'create'; block: BlockData; index: number; linkedEdit?: { id: string; before: string; after: string; editor?: HistoryEditorEdit }; title: string; ownerTab: string | null; at: number }
   | { kind: 'delete'; block: BlockData; index: number; title: string; ownerTab: string | null; at: number }
   | { kind: 'repair'; id: string; before: string; after: string; title: string; ownerTab: string | null; at: number }
   | { kind: 'relabel'; oldPrefix: string; newPrefix: string; ids: string[]; before: Record<string, BlockData>; after: Record<string, BlockData>; title: string; ownerTab: string | null; at: number }
@@ -103,7 +107,7 @@ export interface AppState {
   restoreBackup: (path: string) => Promise<void>;
   loadBlockContent: (id: string) => Promise<void>;
   addBlock: (data?: Partial<BlockData>) => Promise<BlockData | void>;
-  updateBlock: (id: string, data: Partial<BlockData>) => void;
+  updateBlock: (id: string, data: Partial<BlockData>, editor?: HistoryEditorEdit) => void;
   flushBlock: (id: string) => Promise<void>;
   flushPendingSaves: () => Promise<void>;
   previewRelabel: (oldPrefix: string, newPrefix: string) => Promise<SafeRelabelPlan>;
@@ -112,7 +116,7 @@ export interface AppState {
   deleteBlock: (id: string) => Promise<void>;
   separateNextEdit: () => void;
   attachLastEditToCreate: (createdId: string) => void;
-  historyState: { undoLabel?: string; redoLabel?: string; busy: boolean; replayRevision: number };
+  historyState: { undoLabel?: string; redoLabel?: string; busy: boolean; replayRevision: number; selectionRestore?: HistorySelectionRestore };
   historyRequest: HistoryRequest | null;
   historyUndo: () => Promise<void>;
   historyRedo: () => Promise<void>;
@@ -238,8 +242,10 @@ function pushHistory(entry: HistoryEntry) {
   const previous = undoEntries.at(-1);
   if (entry.kind === 'edit' && entry.field === 'content' && previous?.kind === 'edit'
     && previous.field === 'content' && previous.id === entry.id
-    && previous.ownerTab === entry.ownerTab && entry.at - previous.at < 750 && !forceHistoryBoundary) {
+    && previous.ownerTab === entry.ownerTab && entry.at - previous.at < 750 && !forceHistoryBoundary
+    && continuousEditorEdits(previous.editor, entry.editor)) {
     previous.after = entry.after;
+    if (previous.editor && entry.editor) previous.editor.after = entry.editor.after;
     previous.at = entry.at;
   } else if (entry.kind === 'edit' && entry.field === 'title' && previous?.kind === 'relabel'
     && previous.ids.includes(entry.id) && entry.at - previous.at < 5000) {
@@ -300,16 +306,23 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 
 function recoveryWorkspace(state: AppState): RecoveryWorkspace | null {
   if (state.backendMode === 'server') return { mode: 'server', name: state.workspaceName || 'default' };
-  if (state.backendMode === 'local') return { mode: 'local', name: state.workspaceName || 'selected-folder' };
+  if (state.backendMode === 'local') {
+    const id = backendApi.localFolderRecoveryId;
+    const name = state.workspaceName || 'selected-folder';
+    return { mode: 'local', name: id && !id.startsWith('name:') ? id : name,
+      ...(id && !id.startsWith('name:') ? { legacyName: name } : {}) };
+  }
   if (state.backendMode === 'google' && googleDriveWorkspace.folderId) return { mode: 'google', name: googleDriveWorkspace.folderId };
   return null;
 }
 
-async function clearRecoveredDraft(id: string) {
-  const workspace = recoveryWorkspace(useStore.getState());
+async function clearRecoveredDraft(id: string, updatedAt: number, workspace: RecoveryWorkspace | null) {
   if (!workspace) return;
-  await discardRecoveryDraft(workspace, id);
-  useStore.setState(state => ({ recoveredDrafts: state.recoveredDrafts.filter(draft => draft.id !== id) }));
+  const removed = await discardRecoveryDraft(workspace, id, updatedAt);
+  const current = recoveryWorkspace(useStore.getState());
+  if (current?.mode !== workspace.mode || current.name !== workspace.name) return;
+  if (!removed) { await useStore.getState().reviewRecoveryDrafts(); return; }
+  useStore.setState(state => ({ recoveredDrafts: state.recoveredDrafts.filter(draft => draft.id !== id || draft.updatedAt !== updatedAt) }));
 }
 
 function cloneLabelIndex(source?: Record<string, string>): Record<string, string> {
@@ -369,12 +382,20 @@ async function replayHistory(direction: HistoryDirection) {
   const destination = direction === 'undo' ? redoEntries : undoEntries;
   const entry = source.at(-1);
   if (!entry || useStore.getState().historyState.busy) return;
+  const initial = useStore.getState();
+  const pendingSelection = initial.historyState.selectionRestore;
+  const initialOrigin: HistoryEditorOrigin | undefined = pendingSelection?.origin || (initial.activeTab && initial.activeBlockId ? {
+    tabId: initial.activeTab, blockId: initial.activeBlockId, occurrenceKey: initial.activeOccurrenceKey
+  } : undefined);
+  const initialSelection = pendingSelection?.selection || (initialOrigin && readHistorySelection(initialOrigin));
+  const editor = entry.kind === 'edit' && entry.field === 'content' ? entry.editor
+    : entry.kind === 'create' ? entry.linkedEdit?.editor : undefined;
   useStore.setState(state => ({ historyState: { ...state.historyState, busy: true }, historyRequest: null }));
   historyReplayInProgress = true;
   let rollback: (() => Promise<void>) | null = null;
   try {
+    await useStore.getState().flushPendingSaves();
     const store = useStore.getState();
-    await store.flushPendingSaves();
     if (entry.kind === 'edit') {
       const expected = direction === 'undo' ? entry.after : entry.before;
       const replacement = direction === 'undo' ? entry.before : entry.after;
@@ -473,21 +494,50 @@ async function replayHistory(direction: HistoryDirection) {
     source.pop();
     rollback = null;
     destination.push(entry);
+    // A deliberate context change while saving takes precedence over replay
+    // focus. Confirmed cross-tab replay may activate its recorded owner tab.
+    const current = useStore.getState();
+    const contextUnchanged = current.activeTab === initial.activeTab && current.activeBlockId === initial.activeBlockId &&
+      current.activeOccurrenceKey === initial.activeOccurrenceKey;
+    const selectionRestore = editor && contextUnchanged && current.blocksById[editor.origin.tabId] &&
+      !current.viewOnlyBlocks[editor.origin.tabId] ? {
+      origin: editor.origin, selection: direction === 'undo' ? editor.before : editor.after
+    } : undefined;
+    if (selectionRestore && current.blocksById[editor!.origin.tabId] && !current.viewOnlyBlocks[editor!.origin.tabId]) {
+      if (current.activeTab !== editor!.origin.tabId) current.openBlockInTab(editor!.origin.tabId, true);
+    }
     useStore.setState(state => ({ historyState: {
       undoLabel: undoEntries.length ? historyLabel(undoEntries[undoEntries.length - 1]) : undefined,
       redoLabel: redoEntries.length ? historyLabel(redoEntries[redoEntries.length - 1]) : undefined,
       busy: false,
-      replayRevision: state.historyState.replayRevision + 1
+      replayRevision: state.historyState.replayRevision + 1,
+      selectionRestore
     } }));
+    if (selectionRestore) setTimeout(() => {
+      const state = useStore.getState();
+      if (state.historyState.selectionRestore !== selectionRestore) return;
+      useStore.setState({ historyState: { ...state.historyState, selectionRestore: undefined },
+        persistenceError: 'Text restored. Its previous editing location is no longer visible; open that note to continue editing.' });
+    }, 2000);
   } catch (error) {
     let message = errorMessage(error);
     if (rollback) {
       try { await rollback(); }
       catch (rollbackError) { message += ` Rollback also failed: ${errorMessage(rollbackError)}`; }
     }
+    const selectionRestore = initialOrigin && initialSelection && useStore.getState().activeTab === initial.activeTab &&
+      useStore.getState().activeBlockId === initial.activeBlockId && useStore.getState().activeOccurrenceKey === initial.activeOccurrenceKey
+      ? { origin: initialOrigin, selection: initialSelection } : undefined;
     useStore.setState(state => ({ persistenceError: message, historyState: {
-      ...state.historyState, busy: false, replayRevision: state.historyState.replayRevision + 1
+      ...state.historyState, busy: false, replayRevision: state.historyState.replayRevision + 1,
+      selectionRestore
     } }));
+    if (selectionRestore) setTimeout(() => {
+      const state = useStore.getState();
+      if (state.historyState.selectionRestore === selectionRestore) {
+        useStore.setState({ historyState: { ...state.historyState, selectionRestore: undefined } });
+      }
+    }, 2000);
   } finally {
     historyReplayInProgress = false;
     const queued = queuedHistoryDirection;
@@ -502,6 +552,9 @@ async function replayHistory(direction: HistoryDirection) {
 
 function resetEmbeddedWorkspaceCaches() {
   workspaceGeneration += 1;
+  resetContentFindCache(useStore.getState().workspaceRevision + 1);
+  clearContentOutlineCache();
+  clearParsedLinkCache();
   resetEmbeddedEditorLifecycle();
   resetEmbeddedPrefetchWorkspace();
 }
@@ -628,6 +681,7 @@ export const useStore = create<AppState>((set, get) => ({
   reviewRecoveryDrafts: async () => {
     const workspace = recoveryWorkspace(get());
     if (!workspace) return;
+    const workspaceRevision = get().workspaceRevision;
     try {
       const warnings: string[] = [];
       const drafts = await loadRecoveryDrafts(workspace, warning => warnings.push(warning));
@@ -635,39 +689,42 @@ export const useStore = create<AppState>((set, get) => ({
       const pending: RecoveryDraft[] = [];
       for (const draft of drafts) {
         const current = get().blocksById[draft.id];
-        if (current) {
+        if (current && !draft.legacyUnverified) {
           try {
             const saved = await backendApi.loadBlockContent(draft.id);
             if (saved && saved.title === draft.title && saved.label === draft.label && saved.content === draft.content) {
-              await discardRecoveryDraft(workspace, draft.id);
+              if (await discardRecoveryDraft(workspace, draft.id, draft.updatedAt)) continue;
+              pending.push(getLocalRecoveryDraft(workspace, draft.id) || draft);
               continue;
             }
           } catch (error) { warnings.push(`Could not verify saved version of “${draft.title}”: ${errorMessage(error)}`); }
         }
         pending.push(draft);
       }
-      set({ recoveredDrafts: pending, ...(warnings.length ? { persistenceError: warnings.join(' ') } : {}) });
+      if (get().workspaceRevision === workspaceRevision) set({ recoveredDrafts: pending, ...(warnings.length ? { persistenceError: warnings.join(' ') } : {}) });
     } catch (error) { set({ persistenceError: `Could not read recovery drafts: ${errorMessage(error)}` }); }
   },
   restoreRecoveryDraft: async id => {
     const draft = get().recoveredDrafts.find(item => item.id === id);
     if (!draft) return;
+    const workspace = recoveryWorkspace(get());
     try {
       if (dirtyBlockVersions.has(id)) throw new Error('This note has newer unsaved edits. Save or copy those edits before restoring the earlier draft.');
       const latest = await backendApi.loadBlockContent(id);
-      if (!latest || !draft.baseRevision || latest.revision !== draft.baseRevision) throw new Error('The saved note changed or its version cannot be verified. Save this draft as a new note to keep both versions.');
+      if (draft.legacyUnverified || !latest || !draft.baseRevision || latest.revision !== draft.baseRevision) throw new Error('The saved note changed or its version cannot be verified. Save this draft as a new note to keep both versions.');
       set(state => ({ blocksById: { ...state.blocksById, [id]: { ...state.blocksById[id], ...latest } } }));
       get().updateBlock(id, { title: draft.title, label: draft.label,
         ...(draft.content !== undefined ? { content: draft.content } : {}) });
       await get().flushBlock(id);
       if (failedBlockSaves.has(id)) throw failedBlockSaves.get(id);
-      await clearRecoveredDraft(id);
+      await clearRecoveredDraft(id, draft.updatedAt, workspace);
       get().openBlockInTab(id, true);
     } catch (error) { set({ persistenceError: errorMessage(error) }); }
   },
   copyRecoveryDraft: async id => {
     const draft = get().recoveredDrafts.find(item => item.id === id);
     if (!draft) return;
+    const workspace = recoveryWorkspace(get());
     const baseLabel = Array.from(draft.label).length < MAX_BLOCK_LABEL_LENGTH - 30 ? draft.label : `recovered:${id}`;
     let label = `${baseLabel}/recovered`;
     let suffix = 2;
@@ -676,11 +733,13 @@ export const useStore = create<AppState>((set, get) => ({
     const title = `${Array.from(draft.title || 'Untitled note').slice(0, MAX_BLOCK_TITLE_LENGTH - titleSuffix.length).join('')}${titleSuffix}`;
     const copy = await get().addBlock({ title, label, content: draft.content || '' });
     if (!copy) return;
-    try { await clearRecoveredDraft(id); get().openBlockInTab(copy.id, true); }
+    try { await clearRecoveredDraft(id, draft.updatedAt, workspace); get().openBlockInTab(copy.id, true); }
     catch (error) { set({ persistenceError: errorMessage(error) }); }
   },
   discardRecoveryDraft: async id => {
-    try { await clearRecoveredDraft(id); }
+    const draft = get().recoveredDrafts.find(item => item.id === id);
+    if (!draft) return;
+    try { await clearRecoveredDraft(id, draft.updatedAt, recoveryWorkspace(get())); }
     catch (error) { set({ persistenceError: errorMessage(error) }); }
   },
   blockLoadErrors: {},
@@ -694,7 +753,7 @@ export const useStore = create<AppState>((set, get) => ({
     const previous = undoEntries.at(-2);
     if (latest?.kind !== 'edit' || latest.field !== 'content' || previous?.kind !== 'create'
       || previous.block.id !== createdId || latest.at - previous.at > 5000) return;
-    previous.linkedEdit = { id: latest.id, before: latest.before, after: latest.after };
+    previous.linkedEdit = { id: latest.id, before: latest.before, after: latest.after, editor: latest.editor };
     undoEntries.pop();
     trimHistory();
     updateHistoryState();
@@ -817,7 +876,7 @@ export const useStore = create<AppState>((set, get) => ({
     } finally { assetMoveInProgress = false; }
   },
   initBackend: async () => {
-    if (get().isLoaded && backendApi.mode === 'server' && dirtyBlockVersions.size > 0) {
+    if (get().isLoaded && dirtyBlockVersions.size > 0) {
       try {
         // Reconnect must not replace an unsaved paste with the disk version.
         await get().flushPendingSaves();
@@ -1053,6 +1112,7 @@ export const useStore = create<AppState>((set, get) => ({
     try {
       const blocks = await backendApi.loadBlocks();
       if (generation !== workspaceGeneration) return;
+      invalidateIndexedBodies(Object.keys(get().blocksById));
       set(state => ({
         ...normalizeBlocks(blocks),
         blocksRevision: state.blocksRevision + 1,
@@ -1075,27 +1135,60 @@ export const useStore = create<AppState>((set, get) => ({
         delete blockLoadErrors[id];
         return { blockLoadErrors };
       });
-      const fullBlock = await backendApi.loadBlockContent(id);
-      if (generation !== workspaceGeneration) return;
-      if (!fullBlock) throw new Error('The embedded note could not be found.');
-      set(state => {
-        const current = state.blocksById[id];
-        if (!current || current.content !== undefined) return state;
-        const blockLoadErrors = { ...state.blockLoadErrors };
-        delete blockLoadErrors[id];
-        return {
-          blocksById: {
-            ...state.blocksById,
-            [id]: { ...current, content: fullBlock.content, revision: fullBlock.revision || current.revision }
-          },
-          blockLoadErrors
-        };
-      });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const before = get().blocksById[id];
+        if (!before || before.content !== undefined) return;
+        const requestedRevision = before.revision;
+        const fullBlock = await backendApi.loadBlockContent(id);
+        if (generation !== workspaceGeneration) return;
+        if (!fullBlock) throw new Error('The embedded note could not be found.');
+        let retry = false;
+        let newerSnapshot = false;
+        set(state => {
+          const current = state.blocksById[id];
+          if (!current || current.content !== undefined) return state;
+          // The response may have been captured before an external edit. In
+          // that case, use the latest metadata revision to request its body.
+          if (current.revision !== requestedRevision && current.revision !== fullBlock.revision) {
+            retry = true;
+            return state;
+          }
+          // If the GET is newer than metadata (the change event has not
+          // arrived yet), take its metadata with the body as one snapshot.
+          const preserveLocalMetadata = dirtyBlockVersions.has(id) ||
+            current.title !== before.title || current.label !== before.label;
+          const next = preserveLocalMetadata
+            ? { ...current, content: fullBlock.content }
+            : { ...current, ...fullBlock, content: fullBlock.content,
+                revision: fullBlock.revision || current.revision };
+          newerSnapshot = next.revision !== current.revision;
+          const blockLoadErrors = { ...state.blockLoadErrors };
+          delete blockLoadErrors[id];
+          const blocksById = { ...state.blocksById, [id]: next };
+          if (next.title !== current.title || next.label !== current.label || newerSnapshot) {
+            return {
+              ...normalizeBlocks(state.blockOrder.map(blockId => blocksById[blockId]).filter(Boolean)),
+              blocksRevision: state.blocksRevision + 1,
+              blockLoadErrors
+            };
+          }
+          return {
+            blocksById,
+            blockLoadErrors
+          };
+        });
+        if (!retry) {
+          if (newerSnapshot) invalidateIndexedBodies([id]);
+          return;
+        }
+      }
+      throw new Error('The note changed while its content was loading. Try again.');
     } catch (e) {
       if (generation !== workspaceGeneration) return;
+      if (get().blocksById[id]?.content !== undefined) return;
       console.warn("Failed to load block content", e);
       const message = errorMessage(e);
-      set(state => ({
+      set(state => !state.blocksById[id] || state.blocksById[id].content !== undefined ? state : ({
         blockLoadErrors: { ...state.blockLoadErrors, [id]: message }
       }));
       throw e;
@@ -1152,7 +1245,7 @@ export const useStore = create<AppState>((set, get) => ({
       pendingBlockLabels.delete(label);
     }
   },
-  updateBlock: (id, data) => {
+  updateBlock: (id, data, editor) => {
     const current = get().blocksById[id];
     if (!current) return;
     const normalizedData = { ...data };
@@ -1200,7 +1293,7 @@ export const useStore = create<AppState>((set, get) => ({
       });
       if (data.content !== undefined && data.content !== current.content) {
         pushHistory({ kind: 'edit', id, field: 'content', before: current.content || '', after: data.content,
-          title: current.title, ownerTab: get().activeTab, at: Date.now() });
+          title: current.title, ownerTab: get().activeTab, at: Date.now(), editor });
       }
       if (data.title !== undefined && data.title !== current.title) {
         pushHistory({ kind: 'edit', id, field: 'title', before: current.title, after: data.title,
@@ -1228,7 +1321,7 @@ export const useStore = create<AppState>((set, get) => ({
 
     if (data.content !== undefined && data.content !== current.content) {
       pushHistory({ kind: 'edit', id, field: 'content', before: current.content || '', after: data.content,
-        title: current.title, ownerTab: get().activeTab, at: Date.now() });
+        title: current.title, ownerTab: get().activeTab, at: Date.now(), editor });
     }
     if (data.title !== undefined && data.title !== current.title) {
       pushHistory({ kind: 'edit', id, field: 'title', before: current.title, after: data.title,
@@ -1362,6 +1455,12 @@ export const useStore = create<AppState>((set, get) => ({
     const originalIndex = get().blockOrder.indexOf(id);
     const ownerTab = get().activeTab;
     const original = originalIndex >= 0 ? await ensureFullBlock(id) : null;
+    const workspace = recoveryWorkspace(get());
+    let recoveryStamp = get().recoveredDrafts.find(draft => draft.id === id)?.updatedAt;
+    if (workspace) {
+      try { recoveryStamp = getLocalRecoveryDraft(workspace, id)?.updatedAt ?? recoveryStamp; }
+      catch { /* Preserve unreadable browser recovery storage for later review. */ }
+    }
     dirtyBlockVersions.delete(id);
     try {
       await backendApi.deleteBlock(id, original?.revision);
@@ -1396,7 +1495,7 @@ export const useStore = create<AppState>((set, get) => ({
           persistenceError: null
         };
       });
-      try { await clearRecoveredDraft(id); }
+      try { if (recoveryStamp !== undefined) await clearRecoveredDraft(id, recoveryStamp, workspace); }
       catch (error) { set({ persistenceError: `Note deleted, but its recovery draft could not be cleared: ${errorMessage(error)}` }); }
       if (original) pushHistory({ kind: 'delete', block: original, index: originalIndex,
         title: original.title, ownerTab, at: Date.now() });
@@ -1605,6 +1704,12 @@ export const useStore = create<AppState>((set, get) => ({
       try {
         const msg = JSON.parse(e.data);
         if (msg.type === 'update' && msg.block) {
+          const previous = get().blocksById[msg.block.id];
+          if (!dirtyBlockVersions.has(msg.block.id) && previous &&
+            (previous.revision !== msg.block.revision ||
+              (previous.content !== undefined && previous.content !== msg.block.content))) {
+            invalidateIndexedBodies([msg.block.id]);
+          }
           set(state => {
             // An acknowledgement or external event must not replace newer local input
             // while that block is still waiting to be persisted.
@@ -1645,6 +1750,7 @@ export const useStore = create<AppState>((set, get) => ({
             set({ persistenceError: 'This note was deleted elsewhere. Your unsaved draft is still in the editor.' });
             return;
           }
+          invalidateIndexedBodies([msg.id]);
           set(state => {
             const idx = state.blockOrder.indexOf(msg.id);
             if (idx === -1) return state;
@@ -1703,6 +1809,16 @@ async function refreshServerBlocks() {
   try {
     const remote = await backendApi.loadBlocks();
     if (generation !== workspaceGeneration || backendApi.mode !== 'server') return;
+    const current = useStore.getState().blocksById;
+    const remoteIds = new Set(remote.map(block => block.id));
+    const invalidated = new Set(remote.flatMap(block => {
+      const previous = current[block.id];
+      return previous && !dirtyBlockVersions.has(block.id) && previous.revision !== block.revision ? [block.id] : [];
+    }));
+    for (const id of Object.keys(current)) {
+      if (!remoteIds.has(id) && !dirtyBlockVersions.has(id)) invalidated.add(id);
+    }
+    invalidateIndexedBodies(invalidated);
     useStore.setState(state => {
       const merged = remote.map(block => {
         const current = state.blocksById[block.id];
@@ -1825,6 +1941,8 @@ async function flushBlockSave(id: string): Promise<void> {
     if (blockSaveChains.get(id) === chain) blockSaveChains.delete(id);
   }
 }
+
+configureEmbeddedPrefetch(() => useStore.getState());
 
 let lastTabs = useStore.getState().openTabs;
 let lastActiveTab = useStore.getState().activeTab;

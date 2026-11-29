@@ -2,6 +2,8 @@ import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useR
 import { createPortal } from "react-dom";
 import { findNearestExistingParentId, getOrderedBlocks, useStore } from "../store";
 import { CodeMirrorEditor } from "./CodeMirrorEditor";
+import type { HistoryEditorEdit } from '../lib/editor-history-selection';
+import { recoverableLazy } from './RecoverableLazy';
 import { Trash2, FileText, Check, X, Lock, Unlock, CornerLeftUp, AlertTriangle, Link2, Pencil, MoreHorizontal } from "lucide-react";
 import { MathTitle } from "./MathTitle";
 import { normalizeBlockLabel, normalizeBlockTitle, validateBlockMetadata } from "../lib/label-policy";
@@ -10,7 +12,7 @@ import { buildBacklinkIndex } from "../lib/backlinks";
 import { isIPhoneOrIPad } from "../lib/ios-device";
 import { effectiveMathMacros } from "../lib/math-render-settings";
 
-const SafeRelabelModal = React.lazy(() => import("./SafeRelabelModal").then(module => ({ default: module.SafeRelabelModal })));
+const SafeRelabelModal = recoverableLazy('SafeRelabelModal', () => import('./SafeRelabelModal'), module => module.SafeRelabelModal);
 
 export const BlockContainer: React.FC<{ id: string }> = ({ id }) => {
     const block = useStore(state => state.blocksById[id]);
@@ -68,7 +70,7 @@ interface BlockProps {
     focusX: number | null;
     macros: Record<string, string>;
     setActive: (id: string | null, dir?: "start"| "end"|null, path?: string[]|null, pos?: number|null) => void;
-    updateBlock: (id: string, data: any) => void;
+    updateBlock: (id: string, data: any, editor?: HistoryEditorEdit) => void;
     flushBlock: (id: string) => Promise<void>;
     deleteBlock: (id: string) => void;
 }
@@ -239,8 +241,8 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
     }, [beginMetaEdit, block.id]);
 
 
-    const handleContentChange = useCallback((val: string) => {
-        updateBlock(block.id, { content: val });
+    const handleContentChange = useCallback((val: string, edit?: HistoryEditorEdit) => {
+        updateBlock(block.id, { content: val }, edit);
     }, [block.id, updateBlock]);
 
     const handleContentBlur = useCallback((val: string) => {
@@ -354,16 +356,20 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
                                     placeholder="Title"
                                 />
                                 <button 
+                                    type="button"
                                     aria-label="Save block metadata"
-                                    onMouseDown={e => { e.preventDefault(); void submitMeta(); }}
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={e => { e.stopPropagation(); void submitMeta(); }}
                                     disabled={isRepairingLabel}
                                     className="shrink-0 rounded p-1.5 text-emerald-500 transition-colors hover:bg-surface/50 disabled:opacity-50"
                                 >
                                     <Check size={16} />
                                 </button>
                                 <button 
+                                    type="button"
                                     aria-label="Cancel block metadata editing"
-                                    onMouseDown={e => { e.preventDefault(); cancelMeta(); }}
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={e => { e.stopPropagation(); cancelMeta(); }}
                                     className="shrink-0 rounded p-1.5 text-secondary transition-colors hover:bg-surface/50"
                                 >
                                     <X size={16} />
@@ -403,6 +409,17 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
                     )}
                 </div>
                 
+                {!isEditingMeta && !isViewOnly && (
+                    <button
+                        type="button"
+                        onClick={event => { event.stopPropagation(); beginMetaEdit(); }}
+                        aria-label={`Edit title and label for ${block.title || 'Untitled'}`}
+                        title="Edit title and label"
+                        className="shrink-0 rounded p-1 text-secondary/70 opacity-0 transition-colors hover:bg-base/60 hover:text-accent group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
+                    >
+                        <Pencil size={15} aria-hidden="true" />
+                    </button>
+                )}
                 {(isFocused || isIOSDevice) && !isEditingMeta && (
                     <div className="relative flex shrink-0 items-center gap-2 pt-0.5">
                         {nearestParentId && nearestParentLabel && (
@@ -518,6 +535,7 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
             <div className="p-4 relative font-sans text-primary min-h-[3rem] z-20">
                 <CodeMirrorEditor 
                     blockId={block.id}
+                    stateCacheGroup={block.id}
                     content={block.content} 
                     onBlur={handleContentBlur}
                     onChange={handleContentChange}
@@ -535,6 +553,7 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
                 />
             </div>
             {pendingRelabel && <React.Suspense fallback={<RelabelLoading onCancel={() => setPendingRelabel(null)}/>}><SafeRelabelModal
+                recoveryLabel="label change preview" onRecoveryClose={() => { setLabelInput(block.label); setPendingRelabel(null); }}
                 oldPrefix={pendingRelabel.oldPrefix}
                 newPrefix={pendingRelabel.newPrefix}
                 onClose={(completed) => {
