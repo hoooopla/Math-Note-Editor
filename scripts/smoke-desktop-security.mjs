@@ -27,6 +27,15 @@ await once(external, 'listening');
 const externalUrl = `http://127.0.0.1:${external.address().port}`;
 let desktop;
 let succeeded = false;
+let stage = 'launch';
+const checkpoint = name => { stage = name; console.log(`Desktop smoke: ${name}`); };
+// Electron shutdown and main-process evaluation do not always inherit a
+// Playwright timeout. A hung app must fail CI rather than keep it alive forever.
+const watchdog = setTimeout(() => {
+  console.error(`Desktop smoke timed out during ${stage}. Isolated test data: ${root}`);
+  try { desktop?.process().kill('SIGKILL'); }
+  finally { process.exit(1); }
+}, 300_000);
 try {
   const env = { ...process.env, MATH_NOTE_WORKSPACE: workspace, MATH_NOTE_STRESS_USER_DATA: profile };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -35,6 +44,7 @@ try {
   assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), version);
   if (executablePath) assert.equal(await desktop.evaluate(({ app }) => app.isPackaged), true);
   const page = await desktop.firstWindow();
+  checkpoint('workspace checks');
   await desktop.evaluate(({ session }) => {
     globalThis.securityRequestDiagnostics = [];
     session.defaultSession.webRequest.onSendHeaders(details => {
@@ -173,6 +183,7 @@ try {
     }, { text, caret }, { timeout: 5000 });
   }
 
+  checkpoint('diagram compilation');
   // Exercise the actual isolated diagram frame and TeX worker under desktop
   // authentication, rather than assuming ordinary API/image tests cover it.
   assert.match(await page.evaluate(async () => {
@@ -196,6 +207,7 @@ try {
   assert.ok(externalHeaders.length >= 2);
   assert.ok(externalHeaders.every(header => header === undefined), 'Credential leaked to another server');
 
+  checkpoint('window isolation');
   // A second window sharing the default session must not inherit app authority.
   assert.equal(await desktop.evaluate(async ({ BrowserWindow }, url) => {
     const untrusted = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false } });
@@ -205,6 +217,7 @@ try {
     } finally { untrusted.destroy(); }
   }, origin).then(text => JSON.parse(text).error), 'Open this workspace through the desktop app.');
 
+  checkpoint('workspace switching');
   await desktop.evaluate(({ dialog, shell }, nextWorkspace) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [nextWorkspace] });
     shell.openExternal = async () => {};
@@ -226,12 +239,30 @@ try {
   succeeded = true;
   console.log('Desktop security passed: automatic auth, private files, saves, guarded reloads and save failures, images, native undo/redo selections, TikZ diagrams, live updates, draft storage, external header isolation, window isolation, workspace switching and navigation.');
 } catch (error) {
-  if (desktop) console.error('Request diagnostics:', await desktop.evaluate(() => globalThis.securityRequestDiagnostics).catch(() => 'unavailable'));
+  console.error(`Desktop smoke failed during ${stage}:`, error);
+  if (desktop) console.error('Request diagnostics:', await Promise.race([
+    desktop.evaluate(() => globalThis.securityRequestDiagnostics).catch(() => 'unavailable'),
+    new Promise(resolve => setTimeout(() => resolve('diagnostics timed out'), 5000))
+  ]));
   throw error;
 } finally {
-  await desktop?.close().catch(() => {});
+  checkpoint('shutdown');
+  if (desktop) {
+    let closeTimer;
+    await Promise.race([
+      desktop.close().catch(() => {}),
+      new Promise(resolve => { closeTimer = setTimeout(() => {
+        console.error('Desktop shutdown stalled; terminating the isolated test app.');
+        process.exitCode = 1;
+        desktop.process().kill('SIGKILL');
+        resolve();
+      }, 10_000); })
+    ]);
+    clearTimeout(closeTimer);
+  }
   external.closeAllConnections();
   await new Promise(resolve => external.close(resolve));
-  if (succeeded) await fs.rm(root, { recursive: true, force: true });
+  if (succeeded && !process.exitCode) await fs.rm(root, { recursive: true, force: true });
   else console.error(`Isolated security test data retained: ${root}`);
+  clearTimeout(watchdog);
 }
