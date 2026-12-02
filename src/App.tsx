@@ -8,6 +8,7 @@ import { EditorView } from "@codemirror/view";
 import { getOrderedBlocks, hasPendingWorkspaceWrites, useStore } from "./store";
 import { preloadGoogleSignIn } from "./lib/google-drive-workspace";
 import { flushRecoveryWritesOnExit } from "./lib/draft-recovery";
+import { registerEmbeddedPanelScrollGuard } from "./lib/embedded-scroll-coordinator";
 import { BlockContainer } from "./components/Block";
 import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
 import { Search, ScanText, Plus, X, Settings, FolderOpen, Command, FileText, Loader2, Network, FlaskConical, AlertTriangle, Boxes, Cloud, LogOut, ListTree, Undo2, Redo2, Trash2, MoreHorizontal } from "lucide-react";
@@ -26,6 +27,12 @@ const FindPanel = recoverableLazy('FindPanel', () => import('./components/FindPa
 const WorkspaceIssuesModal = recoverableLazy('WorkspaceIssuesModal', () => import('./components/WorkspaceIssuesModal'), module => module.WorkspaceIssuesModal);
 const GraphModal = recoverableLazy('GraphModal', () => import('./components/GraphModal'), module => module.GraphModal);
 const BlockMapModal = recoverableLazy('BlockMapModal', () => import('./components/BlockMapModal'), module => module.BlockMapModal);
+
+// A parent editor still refines its layout after its last embedded widget
+// leaves the viewport. Retain protection until the tab panel itself unmounts.
+// React 19 calls this stable ref's cleanup when the panel is removed.
+const retainTabScrollGuard: React.RefCallback<HTMLDivElement> = panel =>
+    panel ? registerEmbeddedPanelScrollGuard(panel) : undefined;
 
 const shortcutMatches = (event: KeyboardEvent, shortcut: string) => {
     const parts = shortcut.toLowerCase().split('+').map(part => part.trim()).filter(Boolean);
@@ -872,6 +879,7 @@ export default function App() {
                     {openTabs.map(id => (
                         <div
                             key={id}
+                            ref={retainTabScrollGuard}
                             id={`block-tab-panel-${id}`}
                             role="tabpanel"
                             aria-hidden={activeTab !== id || !!activeExplanationId}
@@ -913,7 +921,7 @@ export default function App() {
                             </div>
                         </div>
                     ))}
-                    {explanationTabs.map(tab => <div key={tab.id} id={`explanation-tab-panel-${tab.id}`}
+                    {explanationTabs.map(tab => <div key={tab.id} ref={retainTabScrollGuard} id={`explanation-tab-panel-${tab.id}`}
                         role="tabpanel" tabIndex={-1} aria-label={`Explanation for ${tab.math}`} aria-hidden={activeExplanationId !== tab.id}
                         className={`absolute inset-0 overflow-y-auto p-4 md:p-8 bg-base ${activeExplanationId === tab.id ? 'visible pointer-events-auto' : 'invisible pointer-events-none'}`}>
                         <div className="max-w-3xl mx-auto rounded-xl border border-outline bg-surface p-5">

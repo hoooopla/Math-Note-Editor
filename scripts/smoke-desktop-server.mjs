@@ -21,6 +21,7 @@ const fetch = (url, options = {}) => {
 const projectDir = path.resolve(import.meta.dirname, '..');
 const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'math-note-desktop-smoke-'));
 await fs.writeFile(path.join(workspace, 'legacy-note.md.bak'), 'legacy backup');
+await fs.writeFile(path.join(workspace, 'legacy-without-id.md'), '---\ntitle: Desktop legacy note\nlabel: desktop:legacy\n---\nLegacy body');
 
 function availablePort() {
   return new Promise((resolve, reject) => {
@@ -88,6 +89,26 @@ try {
   for (const [file, contents] of originalNotes) assert.equal(await fs.readFile(path.join(workspace, file), 'utf8'), contents);
   const runtime = await (await fetch(`${url}/api/runtime`)).json();
   if (!runtime.desktop || runtime.testMode) throw new Error(`Unexpected runtime response: ${JSON.stringify(runtime)}`);
+
+  // The bundled authenticated server must agree with loading about legacy
+  // filename IDs, rather than blocking every workspace transformation.
+  const legacyResponse = await fetch(`${url}/api/blocks/legacy-without-id`);
+  assert.equal(legacyResponse.status, 200);
+  assert.equal((await legacyResponse.json()).content, 'Legacy body');
+  const legacyPreview = await fetch(`${url}/api/relabel/preview`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ oldPrefix: 'desktop:legacy', newPrefix: 'desktop:legacy-renamed' })
+  });
+  assert.equal(legacyPreview.status, 200, await legacyPreview.clone().text());
+  const legacyPlan = await legacyPreview.json();
+  assert.deepEqual(legacyPlan.conflicts, []);
+  const legacyCommit = await fetch(`${url}/api/relabel/commit`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ oldPrefix: 'desktop:legacy', newPrefix: 'desktop:legacy-renamed',
+      revision: legacyPlan.revision, signature: legacyPlan.signature })
+  });
+  assert.equal(legacyCommit.status, 200, await legacyCommit.text());
+  assert.equal((await (await fetch(`${url}/api/blocks/legacy-without-id`)).json()).label, 'desktop:legacy-renamed');
 
   const settingsResponse = await fetch(`${url}/api/settings`, {
     method: 'POST',

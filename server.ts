@@ -447,6 +447,12 @@ async function withBlockWriteLock<T>(id: string, operation: () => Promise<T>): P
     }
 }
 
+function blockFileId(data: Record<string, unknown>, filename: string) {
+    // Legacy notes may omit an ID. Resolve them exactly as workspace loading
+    // does; never fall back to the requested ID, which could hide a replacement.
+    return metadataText(data.id, path.basename(filename, '.md'));
+}
+
 function blockMetadata(block: BlockData) {
     return {
         id: block.id,
@@ -492,7 +498,7 @@ async function readCurrentBlock(id: string): Promise<BlockData | null> {
     const filePath = path.join(BLOCKS_DIR, filename);
     rejectWorkspaceSymlinks(filePath);
     const parsed = parseFrontmatter(await fs.readFile(filePath, 'utf-8'));
-    if (metadataText(parsed.data.id) !== id) throw new Error('Note identity changed on disk');
+    if (blockFileId(parsed.data, filename) !== id) throw new Error('Note identity changed on disk');
     const block: BlockData = {
         id,
         title: normalizeBlockTitle(metadataText(parsed.data.title)),
@@ -543,7 +549,7 @@ async function initBlocks() {
             }
             const content = await fs.readFile(filePath, "utf-8");
             const parsed = parseFrontmatter(content);
-            const id = metadataText(parsed.data.id, path.basename(file, ".md"));
+            const id = blockFileId(parsed.data, file);
             return {
                 file,
                 block: {
@@ -1281,7 +1287,7 @@ async function startServer() {
                             try {
                                 rejectWorkspaceSymlinks(candidatePath);
                                 const parsedCandidate = parseFrontmatter(await fs.readFile(candidatePath, 'utf-8'));
-                                if (metadataText(parsedCandidate.data.id) === id) {
+                                if (blockFileId(parsedCandidate.data, candidate) === id) {
                                     blockIdToFileMap.set(id, candidate.replace(/\\/g, '/'));
                                     return;
                                 }
@@ -1295,7 +1301,7 @@ async function startServer() {
                 }
 
                 const parsed = parseFrontmatter(content);
-                const id = metadataText(parsed.data.id, filename.replace(".md", ""));
+                const id = blockFileId(parsed.data, filename);
                 const mappedFilename = blockIdToFileMap.get(id);
                 if (mappedFilename && mappedFilename !== filename) {
                     // Some watchers report only the new path for an external
@@ -1305,7 +1311,7 @@ async function startServer() {
                         const mappedPath = path.join(BLOCKS_DIR, mappedFilename);
                         rejectWorkspaceSymlinks(mappedPath);
                         const mappedText = await fs.readFile(mappedPath, 'utf-8');
-                        const mappedId = metadataText(parseFrontmatter(mappedText).data.id, path.basename(mappedFilename, '.md'));
+                        const mappedId = blockFileId(parseFrontmatter(mappedText).data, mappedFilename);
                         if (mappedId === id) {
                             console.error(`Ignoring duplicate block id "${id}" in "${filename}"; already loaded from "${mappedFilename}"`);
                             return;

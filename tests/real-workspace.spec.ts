@@ -2,6 +2,7 @@ import { expect, test } from 'playwright/test';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { parseFrontmatter, stringifyFrontmatter } from '../src/lib/block-metadata';
 
 const workspace = process.env.MATH_NOTE_REAL_TEST_WORKSPACE;
 if (!workspace) throw new Error('The real-workspace test needs its isolated workspace.');
@@ -12,6 +13,114 @@ async function notePath(id: string) {
     if (!name) throw new Error(`No Markdown file was written for ${id}`);
     return path.join(workspace!, name);
 }
+
+test('startup legacy notes use filename identity without blocking unrelated transformations', async ({ request }) => {
+    const files = ['legacy-startup.md', 'legacy/legacy-nested.md'];
+    const originals = await Promise.all(files.map(file => fs.readFile(path.join(workspace, file), 'utf8')));
+    const notes = await (await request.get('/api/blocks?metaOnly=true')).json();
+    for (const file of files) {
+        const id = path.basename(file, '.md');
+        expect(notes).toContainEqual(expect.objectContaining({ id, label: `real:${id}` }));
+        expect((await request.get(`/api/blocks/${id}`)).ok()).toBe(true);
+    }
+    const target = await (await request.post('/api/blocks', { data: {
+        title: 'Legacy unrelated target', label: 'real:legacy-unrelated-target', content: 'Unaffected body'
+    } })).json();
+    const response = await request.post('/api/relabel/preview', { data: {
+        oldPrefix: target.label, newPrefix: 'real:legacy-unrelated-renamed'
+    } });
+    expect(response.ok(), await response.text()).toBe(true);
+    const plan = await response.json();
+    expect(plan.conflicts).toEqual([]);
+    const commit = await request.post('/api/relabel/commit', { data: {
+        oldPrefix: target.label, newPrefix: 'real:legacy-unrelated-renamed', revision: plan.revision, signature: plan.signature
+    } });
+    expect(commit.ok(), await commit.text()).toBe(true);
+    expect((await (await request.get(`/api/blocks/${target.id}`)).json()).label).toBe('real:legacy-unrelated-renamed');
+    for (let index = 0; index < files.length; index++) {
+        expect(await fs.readFile(path.join(workspace, files[index]), 'utf8')).toBe(originals[index]);
+    }
+});
+
+test('legacy notes added in a subfolder can be relabeled, undone, and redone without changing filenames or identities', async ({ page, request }) => {
+    const targetFile = path.join(workspace, 'legacy', 'legacy-editable.md');
+    const referenceFile = path.join(workspace, 'legacy', 'legacy-reference.md');
+    const oldLabel = 'real:legacy-editable';
+    const newLabel = 'real:legacy-renamed';
+    await fs.writeFile(targetFile, `---\ntitle: Editable legacy note\nlabel: ${oldLabel}\n---\nTarget body with $x^2$.\n`);
+    await fs.writeFile(referenceFile, `---\nid: null\ntitle: Legacy reference\nlabel: real:legacy-reference\n---\nSee [[${oldLabel}]].\n`);
+    await expect.poll(async () => {
+        const notes = await (await request.get('/api/blocks?metaOnly=true')).json();
+        return notes.filter((note: { id: string }) => ['legacy-editable', 'legacy-reference'].includes(note.id)).length;
+    }).toBe(2);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(oldLabel);
+    await search.press('Enter');
+    const panel = page.locator('[role="tabpanel"][aria-hidden="false"]');
+    await panel.locator('[data-testid^="block-metadata-header-"]').dblclick();
+    await page.getByLabel('Block label').fill(newLabel);
+    await page.getByLabel('Save block metadata').click();
+    await expect(page.getByText('Tree transformation', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: /Rename node|Move and rename subtree/ }).click();
+    await expect(page.getByText('Tree transformation complete')).toBeVisible();
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
+
+    const check = async (label: string) => {
+        await expect.poll(async () => {
+            const target = parseFrontmatter(await fs.readFile(targetFile, 'utf8'));
+            const reference = parseFrontmatter(await fs.readFile(referenceFile, 'utf8'));
+            return { targetId: target.data.id, label: target.data.label, body: target.content,
+                referenceId: reference.data.id, reference: reference.content };
+        }).toEqual({ targetId: 'legacy-editable', label, body: 'Target body with $x^2$.\n',
+            referenceId: 'legacy-reference', reference: `See [[${label}]].\n` });
+    };
+    await check(newLabel);
+    await page.keyboard.press('ControlOrMeta+z');
+    const undo = page.getByRole('dialog', { name: /^Undo\b/i });
+    await expect(undo).toBeVisible();
+    await undo.getByRole('button', { name: 'Undo', exact: true }).click();
+    await check(oldLabel);
+    await page.keyboard.press('ControlOrMeta+Shift+z');
+    const redo = page.getByRole('dialog', { name: /^Redo\b/i });
+    await expect(redo).toBeVisible();
+    await redo.getByRole('button', { name: 'Redo', exact: true }).click();
+    await check(newLabel);
+});
+
+test('a genuine external ID change still blocks stale saves and transformation previews', async ({ request }) => {
+    const created = await (await request.post('/api/blocks', { data: {
+        title: 'Identity guard', label: 'real:identity-guard', content: 'Original body'
+    } })).json();
+    const file = await notePath(created.id);
+    // Create a backup for cleanup through the normal reload/restore path.
+    const saved = await request.put(`/api/blocks/${created.id}`, { data: {
+        baseRevision: created.revision, content: 'Saved body'
+    } });
+    expect(saved.ok()).toBe(true);
+    const current = (await saved.json()).block;
+    const parsed = parseFrontmatter(await fs.readFile(file, 'utf8'));
+    const changedId = 'external-replacement-id';
+    const external = stringifyFrontmatter({ ...parsed.data, id: changedId }, parsed.content);
+    try {
+        await fs.writeFile(file, external);
+        const response = await request.put(`/api/blocks/${created.id}`, { data: {
+            baseRevision: current.revision, content: 'Stale overwrite'
+        } });
+        expect(response.ok()).toBe(false);
+        expect((await response.json()).error).toContain('Note identity changed on disk');
+        const preview = await request.post('/api/relabel/preview', { data: {
+            oldPrefix: current.label, newPrefix: 'real:identity-guard-renamed'
+        } });
+        expect(preview.ok()).toBe(false);
+        expect((await preview.json()).error).toContain('Note identity changed on disk');
+        expect(await fs.readFile(file, 'utf8')).toBe(external);
+    } finally {
+        const restore = await request.post('/api/backups/restore', { data: { path: path.basename(file) } });
+        expect(restore.ok(), await restore.text()).toBe(true);
+    }
+});
 
 test('untrusted requests leave real note files unchanged', async ({ request, baseURL }) => {
     const saved = await (await request.post('/api/blocks', { data: {
