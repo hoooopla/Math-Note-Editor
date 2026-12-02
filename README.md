@@ -59,7 +59,8 @@ The development server uses `blocks/` by default. Set `MATH_NOTE_WORKSPACE` to u
 
 ## Development
 
-Requires Node.js and npm.
+Requires Node.js 22 or newer and npm. The desktop packaging toolchain uses a
+patched `tar` dependency that requires Node.js 22; GitHub Actions uses Node.js 22.
 
 ```bash
 npm install

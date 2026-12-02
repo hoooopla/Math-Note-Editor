@@ -357,7 +357,10 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                         return true;
                     } else {
                         // Preserve indentation without continuing a lazy quote.
-                        const indentMatch = lineText.match(/^(\s*)/);
+                        // Whitespace after the split already moves to the new
+                        // line. Copy only indentation before the selection so
+                        // Enter within leading whitespace cannot duplicate it.
+                        const indentMatch = lineText.slice(0, selection.from - line.from).match(/^(\s*)/);
                         const indent = indentMatch ? indentMatch[1] : "";
 
                         view.dispatch({
