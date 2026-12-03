@@ -26,7 +26,13 @@ function localRequestHeaders(details, active, mainContentsId) {
       const rendererPath = '/tikz-renderer.html';
       const openingRenderer = details.resourceType === 'subFrame' && target.pathname === rendererPath
         && (trustedRoot(frame) || trustedRoot(frame?.parent));
-      if (!trustedRoot(frame) && !openingRenderer) {
+      // The new document can request bundled files before Electron updates the
+      // frame URL after switching workspaces. Use the request's Chromium origin
+      // for these generated files only. Workspace APIs still require the frame.
+      const loadingBundle = !frame?.parent && details.initiatorOrigin === active.origin && details.method === 'GET'
+        && ((details.resourceType === 'script' && /^\/assets\/[\w-]+\.js$/.test(target.pathname))
+          || (details.resourceType === 'stylesheet' && /^\/assets\/[\w-]+\.css$/.test(target.pathname)));
+      if (!trustedRoot(frame) && !openingRenderer && !loadingBundle) {
         const rendererResource = frame?.parent && trustedRoot(frame.parent)
           && new URL(frame.url).origin === active.origin && new URL(frame.url).pathname === rendererPath
           && (target.pathname === '/tikz-renderer-controller.js' || target.pathname.startsWith('/vendor/'));

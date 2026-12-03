@@ -30,6 +30,29 @@ test('only the trusted main window and origin receive the active credential', ()
   assert.equal(localRequestHeaders({ ...details, webContentsId: undefined }, active, undefined)[AUTH_HEADER], undefined);
 });
 
+test('only generated startup assets can use the new request origin before the frame commits', () => {
+  const active = createLocalSession(3211);
+  const bundle = {
+    url: active.origin + '/assets/index-Bo8rBT-N.js', method: 'GET', resourceType: 'script',
+    webContentsId: 42, initiatorOrigin: active.origin, requestHeaders: {},
+    frame: { parent: null, url: 'http://127.0.0.1:3210/' }
+  };
+  for (const frame of [bundle.frame, null, { parent: null, url: '' }]) {
+    assert.equal(localRequestHeaders({ ...bundle, frame }, active, 42)[AUTH_HEADER], active.token);
+    const stylesheet = { ...bundle, frame, url: active.origin + '/assets/index-EasyW8r1.css', resourceType: 'stylesheet' };
+    assert.equal(localRequestHeaders(stylesheet, active, 42)[AUTH_HEADER], active.token);
+  }
+  for (const change of [
+    { initiatorOrigin: 'http://127.0.0.1:3210' }, { initiatorOrigin: 'null' }, { initiatorOrigin: undefined },
+    { webContentsId: 43 }, { method: 'POST' }, { resourceType: 'xhr' }, { resourceType: 'subFrame' },
+    { url: active.origin + '/api/blocks' }, { url: active.origin + '/api/assets/notes.js' },
+    { url: active.origin + '/vendor/tikzjax.js' }, { url: 'https://example.com/assets/index-Bo8rBT-N.js' },
+    { frame: { parent: { url: active.origin }, url: active.origin + '/tikz-renderer.html' } }
+  ]) {
+    assert.equal(localRequestHeaders({ ...bundle, ...change }, active, 42)[AUTH_HEADER], undefined, JSON.stringify(change));
+  }
+});
+
 test('the diagram child frame can load only its renderer resources, never workspace APIs', () => {
   const active = createLocalSession(3210);
   const parent = { parent: null, url: active.origin + '/' };

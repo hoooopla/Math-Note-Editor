@@ -48,7 +48,8 @@ try {
   await desktop.evaluate(({ session }) => {
     globalThis.securityRequestDiagnostics = [];
     session.defaultSession.webRequest.onSendHeaders(details => {
-      globalThis.securityRequestDiagnostics.push({ stage: 'headers', path: new URL(details.url).pathname,
+      const { origin, pathname } = new URL(details.url);
+      globalThis.securityRequestDiagnostics.push({ origin, path: pathname, initiator: details.initiatorOrigin,
         method: details.method, type: details.resourceType, contents: details.webContentsId,
         frame: details.frame?.url, parent: details.frame?.parent?.url,
         authenticated: Object.keys(details.requestHeaders).some(name => name.toLowerCase() === 'x-math-note-session') });
@@ -228,6 +229,13 @@ try {
   ]);
   assert.notEqual(new URL(page.url()).origin, origin);
   await page.getByRole('button', { name: 'Search', exact: true }).waitFor();
+  const nextOrigin = new URL(page.url()).origin;
+  const startupScripts = await desktop.evaluate((_, nextOrigin) => globalThis.securityRequestDiagnostics.filter(
+    request => request.origin === nextOrigin && request.type === 'script' && request.path.startsWith('/assets/')
+  ), nextOrigin);
+  assert.ok(startupScripts.length > 0, 'The second workspace must load its own frontend bundle');
+  assert.ok(startupScripts.every(request => request.authenticated), 'Second workspace bundle requests must be authenticated');
+  assert.ok(startupScripts.some(request => request.initiator === nextOrigin), 'Chromium must identify the new document as the initiator');
   assert.equal(await page.evaluate(async () => (await (await fetch('/api/runtime')).json()).workspaceName), 'second');
   assert.equal(await page.evaluate(async () => (await fetch('/api/blocks')).ok), true);
   await page.evaluate(() => {
@@ -241,7 +249,7 @@ try {
 } catch (error) {
   console.error(`Desktop smoke failed during ${stage}:`, error);
   if (desktop) console.error('Request diagnostics:', await Promise.race([
-    desktop.evaluate(() => globalThis.securityRequestDiagnostics).catch(() => 'unavailable'),
+    desktop.evaluate(() => globalThis.securityRequestDiagnostics?.slice(-30)).catch(() => 'unavailable'),
     new Promise(resolve => setTimeout(() => resolve('diagnostics timed out'), 5000))
   ]));
   throw error;
