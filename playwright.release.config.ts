@@ -7,7 +7,11 @@ const port = process.env.PLAYWRIGHT_PORT || '3413';
 const workspace = mkdtempSync(path.join(tmpdir(), 'math-note-release-tests-'));
 process.once('exit', () => rmSync(workspace, { recursive: true, force: true }));
 export default defineConfig({
-    testDir: './tests', testMatch: 'release-smoke.spec.ts', workers: 1, retries: 0,
+    testDir: './tests', workers: 1, retries: 0,
+    projects: [
+        { name: 'chromium', testMatch: ['release-smoke.spec.ts', 'mobile-scroll.spec.ts'] },
+        { name: 'webkit-mobile', testMatch: 'mobile-scroll.spec.ts', use: { browserName: 'webkit' } }
+    ],
     outputDir: '.playwright-results/release',
     use: { baseURL: `http://127.0.0.1:${port}`, serviceWorkers: 'block', trace: 'retain-on-failure' },
     webServer: {

@@ -8,6 +8,7 @@ desktop smoke tests also allocate a separate user profile.
 
 ```sh
 npm ci
+npx playwright install chromium webkit
 npm run lint
 npm audit --audit-level=high
 npm run test:security
@@ -46,7 +47,10 @@ isolate that cache.
   Gatekeeper. An unsigned local unpacked smoke is not this check.
 - Safari and iOS: verify local/Drive workspace opening, reading scroll, expanding
   nested notes, pencil/edit transitions, selection, explanations, and resume.
-  Chromium mobile emulation is not native Safari verification.
+  On an iPhone, scroll through a long note with wrapped math and expanded
+  references. Check slow drags, flick momentum, reversal, and rotation against
+  visible headings. The production WebKit check scripts scroll steps in a phone
+  viewport. Physical Safari exercises the native gesture and browser toolbar.
 - VoiceOver or another screen reader: check accessible names, reading order,
   focus restoration, dialog trapping, outline navigation, and math explanations.
   Automated keyboard tests do not validate spoken output.

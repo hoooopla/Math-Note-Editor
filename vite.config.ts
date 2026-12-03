@@ -78,6 +78,65 @@ function addCodeMirrorRenderAhead(source: string) {
   return patched;
 }
 
+function stabilizeCodeMirrorTextMetrics(source: string) {
+  if (source.includes('mathNoteTextMetricsStyle')) return source;
+  // Stock CodeMirror samples a short visible line first. With proportional
+  // text, moving from a narrow sample to a wide one rebuilds the entire height
+  // map and can replace the visible passage without any change to scrollTop.
+  const sampleStart = '        let lineMeasure = this.tile.blockTiles(tile => {';
+  const sampleEnd = '        // If no workable line exists, force a layout of a measurable element';
+  const start = source.indexOf(sampleStart);
+  const end = source.indexOf(sampleEnd, start);
+  if (start < 0 || end < 0) throw new Error('The pinned CodeMirror text measurement changed.');
+  let patched = source.slice(0, start) + source.slice(end).replace(sampleEnd,
+    '        // Measure ordinary text consistently, independent of the viewport.');
+
+  const replacements: Array<[string, string]> = [
+    ['dummy.style.width = "99999px";', 'dummy.style.width = "max-content";\n        dummy.style.whiteSpace = "nowrap";\n        dummy.style.visibility = "hidden";'],
+    ['rect.width / 27', 'rect.width / dummy.textContent.length'],
+    ['        let whiteSpace = style.whiteSpace;\n        this.defaultTextDirection',
+     `        let whiteSpace = style.whiteSpace;
+        const mathNoteTextMetricsStyle = [style.fontFamily, style.fontSize, style.fontWeight, style.fontStyle,
+            style.lineHeight, style.letterSpacing, style.wordSpacing].join("|");
+        const mathNoteTypographyChanged = this.mathNoteTextMetricsStyle !== mathNoteTextMetricsStyle;
+        this.mathNoteTextMetricsStyle = mathNoteTextMetricsStyle;
+        this.mathNoteReflowed = false;
+        this.defaultTextDirection`],
+    ['        let contentWidth = domRect.width;\n        if (this.contentDOMWidth',
+     `        let contentWidth = domRect.width;
+        const mathNoteWidthChanged = Math.abs(contentWidth - this.contentDOMWidth) > 1;
+        const mathNoteGeometryChanged = mathNoteTypographyChanged || mathNoteWidthChanged;
+        if (mathNoteGeometryChanged && contentWidth > 0) refresh = measureContent = true;
+        if (this.contentDOMWidth`],
+    ['                if (refresh) {\n                    view.docView.minWidth = 0;',
+     `                if (mathNoteWidthChanged && oracle.lineWrapping && lineHeight > 0) refresh = true;
+                if (refresh) {
+                    this.mathNoteReflowed = true;
+                    view.docView.minWidth = 0;`],
+    ['        let { scrollAnchorPos, scrollAnchorHeight } = this.viewState;',
+     '        let { scrollAnchorPos, scrollAnchorHeight } = this.viewState, mathNoteReflowed = false;'],
+    ['                let changed = this.viewState.measure();\n                if (!changed && !this.measureRequests.length && this.viewState.scrollTarget == null)',
+     `                let changed = this.viewState.measure();
+                mathNoteReflowed ||= this.viewState.mathNoteReflowed &&
+                    scroll?.classList.contains("outline-tab-panel") && !this.dom.parentElement?.closest(".cm-editor");
+                // A reflow can replace the viewport on the first pass and
+                // have no new measurements on the second. Keep the old source
+                // anchor until the normal compensation path can run.
+                if (!changed && !mathNoteReflowed && !this.measureRequests.length && this.viewState.scrollTarget == null)`],
+    ['(scroll == this.scrollDOM || this.hasFocus ||\n                                    Math.max(this.inputState.lastWheelEvent',
+     '(scroll == this.scrollDOM || this.hasFocus || mathNoteReflowed ||\n                                    Math.max(this.inputState.lastWheelEvent'],
+    ['                            this.viewState.scrollTarget = null;\n                            scrollAnchorHeight = -1;',
+     '                            this.viewState.scrollTarget = null;\n                            mathNoteReflowed = false;\n                            scrollAnchorHeight = -1;'],
+    ['                                scrollAnchorHeight = -1;\n                                continue;\n                            }\n                        }',
+     '                                mathNoteReflowed = false;\n                                scrollAnchorHeight = -1;\n                                continue;\n                            }\n                        }']
+  ];
+  for (const [needle, replacement] of replacements) {
+    if (!patched.includes(needle)) throw new Error('The pinned CodeMirror reading layout changed.');
+    patched = patched.replace(needle, replacement);
+  }
+  return patched;
+}
+
 function codeMirrorRenderAheadPlugin(): Plugin {
   const isCodeMirrorView = (id: string) => id.split('?')[0].replaceAll('\\', '/').endsWith('/@codemirror/view/dist/index.js');
   return {
@@ -85,7 +144,7 @@ function codeMirrorRenderAheadPlugin(): Plugin {
     enforce: 'pre',
     transform(code, id) {
       if (!isCodeMirrorView(id)) return null;
-      return { code: addCodeMirrorRenderAhead(code), map: null };
+      return { code: stabilizeCodeMirrorTextMetrics(addCodeMirrorRenderAhead(code)), map: null };
     }
   };
 }
@@ -95,7 +154,7 @@ function codeMirrorRenderAheadEsbuildPlugin() {
     name: 'math-note-codemirror-render-ahead',
     setup(build: { onLoad: (options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents: string; loader: 'js' }>) => void }) {
       build.onLoad({ filter: /@codemirror[\\/]view[\\/]dist[\\/]index\.js$/ }, async args => ({
-        contents: addCodeMirrorRenderAhead(await fs.promises.readFile(args.path, 'utf8')),
+        contents: stabilizeCodeMirrorTextMetrics(addCodeMirrorRenderAhead(await fs.promises.readFile(args.path, 'utf8'))),
         loader: 'js'
       }));
     }
