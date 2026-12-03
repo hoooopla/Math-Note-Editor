@@ -11,6 +11,7 @@ import { flushRecoveryWritesOnExit } from "./lib/draft-recovery";
 import { registerEmbeddedPanelScrollGuard } from "./lib/embedded-scroll-coordinator";
 import { BlockContainer } from "./components/Block";
 import { CodeMirrorEditor } from "./components/CodeMirrorEditor";
+import { EmbeddedBorderTooltip } from "./components/EmbeddedBorderTooltip";
 import { Search, ScanText, Plus, X, Settings, FolderOpen, Command, FileText, Loader2, Network, FlaskConical, AlertTriangle, Boxes, Cloud, LogOut, ListTree, Undo2, Redo2, Trash2, MoreHorizontal } from "lucide-react";
 import { ContentOutline } from "./components/ContentOutline";
 import { useDialogFocus } from "./lib/use-dialog-focus";
@@ -995,6 +996,7 @@ export default function App() {
             </div>
             
             {isSearchModalOpen && <React.Suspense fallback={<ModalLoading label="Loading search"/>}><SearchModal recoveryLabel="search" onRecoveryClose={() => setIsSearchModalOpen(false)} isOpen onClose={() => setIsSearchModalOpen(false)} /></React.Suspense>}
+            <EmbeddedBorderTooltip />
             {isFindOpen && <React.Suspense fallback={null}><FindPanel recoveryLabel="content search" onRecoveryClose={() => setIsFindOpen(false)} onClose={() => setIsFindOpen(false)} /></React.Suspense>}
             {isGraphModalOpen && (
                 <React.Suspense fallback={

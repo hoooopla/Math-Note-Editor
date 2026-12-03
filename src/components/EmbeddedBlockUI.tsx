@@ -424,6 +424,13 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
     }
 
     // if_toggled = open
+    const borderTitle = renderedTitle?.trim() ? renderedTitle : fullLabel;
+    const originalTitle = targetBlock.title?.trim();
+    const borderHint = {
+        'data-embed-border-title': borderTitle,
+        'data-embed-border-original': parsedEmbed.alias && originalTitle && originalTitle !== displayTitle
+            ? originalTitle : undefined
+    };
     const activateParentEditor = (x?: number) => {
         const store = useStore.getState();
         const parentBlockId = store.blockIdByLabel[parentLabel];
@@ -684,7 +691,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     ...outerStyle
                 }}
             >
-                <div ref={bodyNavigationRef as React.RefObject<HTMLDivElement>} data-embed-nav-body="true" className="border-l-2 border-accent/30 bg-[var(--standout-inner-bg)] rounded-r-xl font-sans text-primary relative overflow-visible mt-1"
+                <div ref={bodyNavigationRef as React.RefObject<HTMLDivElement>} data-embed-nav-body="true" {...borderHint} className="border-l-2 border-accent/30 bg-[var(--standout-inner-bg)] rounded-r-xl font-sans text-primary relative overflow-visible mt-1"
                      style={{ 
                          paddingLeft: `${contentPl}px`, 
                          paddingRight: `${contentPr}px`, 
@@ -737,7 +744,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
             </span>
         );
         const body = (
-            <span ref={bodyNavigationRef as React.RefObject<HTMLSpanElement>} data-embed-nav-body="true" className={`block w-full ${compactTerminalSpacing ? 'pt-2 pb-1 mb-0' : 'py-2 mb-1'} border-l-2 border-accent/30 select-text bg-surface/30 rounded-r-lg relative overflow-visible mt-1`}
+            <span ref={bodyNavigationRef as React.RefObject<HTMLSpanElement>} data-embed-nav-body="true" {...borderHint} className={`block w-full ${compactTerminalSpacing ? 'pt-2 pb-1 mb-0' : 'py-2 mb-1'} border-l-2 border-accent/30 select-text bg-surface/30 rounded-r-lg relative overflow-visible mt-1`}
                      style={{
                          paddingLeft: `${indentWidth}px`
                      }}
