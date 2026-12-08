@@ -26,7 +26,7 @@ async function read(editor: Locator) {
         const url = '/node_modules/.vite/deps/@codemirror_view.js';
         const { EditorView } = await import(url);
         const v = EditorView.findFromDOM(el);
-        return { text: v.state.doc.toString(), anchor: v.state.selection.main.anchor, head: v.state.selection.main.head, focused: v.hasFocus };
+        return v && { text: v.state.doc.toString(), anchor: v.state.selection.main.anchor, head: v.state.selection.main.head, focused: v.hasFocus };
     });
 }
 async function check(editor: Locator, text: string, anchor: number, head = anchor) {
@@ -49,8 +49,9 @@ test('backward deletion restores the original caret, while replacement restores 
     await select(editor, 4); await page.keyboard.press('Backspace');
     await page.keyboard.press('ControlOrMeta+z'); await check(editor, 'abcdef', 4);
     await page.keyboard.press('ControlOrMeta+Shift+z'); await check(editor, 'abcef', 3);
-    await page.keyboard.press('ControlOrMeta+z');
-    await select(editor, 4, 2); await page.keyboard.insertText('X');
+    await page.keyboard.press('ControlOrMeta+z'); await check(editor, 'abcdef', 4);
+    await select(editor, 4, 2); await check(editor, 'abcdef', 4, 2);
+    await page.keyboard.insertText('X'); await check(editor, 'abXef', 3);
     await page.keyboard.press('ControlOrMeta+z'); await check(editor, 'abcdef', 4, 2);
     await page.keyboard.press('ControlOrMeta+Shift+z'); await check(editor, 'abXef', 3);
 });

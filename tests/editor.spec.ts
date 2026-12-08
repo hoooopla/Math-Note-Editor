@@ -3510,11 +3510,12 @@ test('moves up from display math into the preceding open embed suffix', async ({
     await expect(rootEditor.locator('.cm-math-editing').first()).toBeVisible();
     await page.keyboard.press('ArrowUp');
 
-    const suffixRect = await suffix.evaluate(element => element.getBoundingClientRect().toJSON());
-    const caretRect = await rootEditor.locator(':scope > .cm-scroller > .cm-layer .cm-cursor-primary')
-        .evaluate(element => element.getBoundingClientRect().toJSON());
-    expect(caretRect.top).toBeLessThan(suffixRect.bottom);
-    expect(caretRect.bottom).toBeGreaterThan(suffixRect.top);
+    const caret = rootEditor.locator(':scope > .cm-scroller > .cm-layer .cm-cursor-primary');
+    await expect.poll(async () => {
+        const [suffixRect, caretRect] = await Promise.all([suffix.boundingBox(), caret.boundingBox()]);
+        return !!suffixRect && !!caretRect && caretRect.height > 0
+            && caretRect.y < suffixRect.y + suffixRect.height && caretRect.y + caretRect.height > suffixRect.y;
+    }).toBe(true);
     await expect(page.getByTestId(`embedded-editor-host-${child.id}`).locator('.cm-focused')).toHaveCount(0);
 });
 

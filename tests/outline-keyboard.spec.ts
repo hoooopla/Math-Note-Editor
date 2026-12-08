@@ -15,12 +15,16 @@ async function openOutline(page: Page, content: string) {
     const search = page.getByPlaceholder('Search blocks or create new...');
     await search.fill('keyboard:outline');
     await search.press('Enter');
+    await expect(search).toBeHidden();
+    const panel = page.locator(`#block-tab-panel-${note.id}[aria-hidden="false"]`);
+    await expect(panel.locator('.cm-content').first()).toBeVisible();
     const trigger = page.getByRole('button', { name: 'Open content outline' });
     await trigger.focus();
-    await trigger.press('Enter');
+    await expect(trigger).toBeFocused();
+    await page.keyboard.press('Enter');
     const tree = page.getByRole('tree', { name: 'Sections in reading order' });
     await expect(tree).toBeVisible();
-    return { note, tree, panel: page.locator('[role="tabpanel"][aria-hidden="false"]') };
+    return { note, tree, panel };
 }
 
 test('one Tab stop supports tree keys without navigating until Enter', async ({ page }) => {

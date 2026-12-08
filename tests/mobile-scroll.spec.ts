@@ -31,11 +31,19 @@ test('uses the same wrapping metrics for narrow and wide visible glyphs', async 
         await search.press('Enter');
         const content = page.locator(`#block-tab-panel-${ids[index]} .cm-content`).first();
         await expect(content).toBeVisible();
+        await expect(content).toHaveText(name === 'narrow' ? 'iiiiiiiiiiii' : 'WWWWWWWWWWWW');
         widths.push(await content.evaluate(async element => {
             await document.fonts.ready;
-            // This is the actual pinned CodeMirror view used by the bundle.
-            const tile = (element as HTMLElement & { cmTile: { view: { defaultCharacterWidth: number } } }).cmTile;
-            return tile.view.defaultCharacterWidth;
+            const { view } = (element as HTMLElement & { cmTile: { view: {
+                defaultCharacterWidth: number;
+                requestMeasure: (request: { read: () => number; write: (width: number) => void }) => void;
+            } } }).cmTile;
+            // Read after CodeMirror measures the editor. Visibility alone can
+            // precede the first layout pass, leaving the default 7px estimate.
+            return new Promise<number>(resolve => view.requestMeasure({
+                read: () => view.defaultCharacterWidth,
+                write: resolve
+            }));
         }));
     }
     expect(widths[0]).toBeGreaterThan(0);
