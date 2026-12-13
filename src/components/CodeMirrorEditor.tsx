@@ -1016,7 +1016,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
     }, [isReadOnly, isFocused, isDormant, focusDirection, focusX, focusRequestKey]);
 
     // Sync external content changes
-    useEffect(() => {
+    useLayoutEffect(() => {
         const isHistoryReplay = !!blockId && lastReplayRevisionRef.current !== replayRevision;
         lastReplayRevisionRef.current = replayRevision;
         if (viewRef.current) {

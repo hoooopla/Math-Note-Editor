@@ -16,6 +16,7 @@ export function normalizeBlockTitle(value: string): string {
 export function validateBlockLabel(value: string): string | null {
     if (!value) return "Label cannot be empty";
     if (value.startsWith("@")) return "Label cannot start with @ because @ is reserved for standout embedded blocks";
+    if (value.startsWith("../")) return "Label cannot start with ../ because ../ is reserved for relative references";
     if (value.startsWith("/")) return "Label cannot start with / because / is reserved for relative embedded-block references";
     if (CONTROL_OR_INVISIBLE.test(value)) return "Label cannot contain line breaks, control characters, or invisible direction markers";
     if (Array.from(value).length > MAX_BLOCK_LABEL_LENGTH) return `Label cannot exceed ${MAX_BLOCK_LABEL_LENGTH} characters`;

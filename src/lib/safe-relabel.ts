@@ -1,5 +1,5 @@
-import { encodeEmbeddedLabel, parseEmbeddedLinks, targetBounds } from "./embedded-link-syntax";
-import { validateBlockLabel } from "./label-policy";
+import { encodeEmbeddedLabel, parseEmbeddedLinks, targetBounds, resolveEmbeddedLabel, relativeEmbeddedLabel } from "./embedded-link-syntax";
+import { normalizeBlockTitle, validateBlockLabel, validateBlockTitle } from "./label-policy";
 import { splitPath } from "./utils/path";
 
 export type RelabelChangeType =
@@ -55,6 +55,9 @@ export interface SafeRelabelPlan {
     warnings: string[];
     revision?: string;
     signature?: string;
+    // History replays restore exact source spelling inside the same guarded
+    // transaction as the label move, never through a later ordinary save.
+    historyRestore?: { expected: RelabelBlockInput[]; desired: RelabelBlockInput[] };
 }
 
 export function relabelPlanSignatureInput(plan: SafeRelabelPlan): string {
@@ -151,7 +154,7 @@ function replaceLinkTarget(rawInner: string, newStoredLabel: string): string {
     let end = bounds.end;
     while (start < end && /\s/.test(parsed.text[start])) start++;
     while (end > start && /\s/.test(parsed.text[end - 1])) end--;
-    const encoded = encodeEmbeddedLabel(newStoredLabel, { relative: newStoredLabel.startsWith("/") });
+    const encoded = encodeEmbeddedLabel(newStoredLabel, { relative: newStoredLabel.startsWith("/") || newStoredLabel.startsWith("../") });
     return `[[${parsed.text.slice(0, start)}${encoded}${parsed.text.slice(end)}]]`;
 }
 
@@ -198,16 +201,28 @@ export function buildSafeRelabelPlan(
         const content = block.content || "";
         const newSourceLabel = replacePathPrefix(block.label, oldPrefix, newPrefix);
         for (const link of parseEmbeddedLinks(content)) {
-            const oldTarget = link.relative ? block.label + link.label : link.label;
+            const oldTarget = resolveEmbeddedLabel(link, block.label);
             const sourceMoved = newSourceLabel !== block.label;
             const targetMoved = hasPathPrefix(oldTarget, oldPrefix);
             if (!targetMoved && !(sourceMoved && link.relative)) continue;
             const newTarget = replacePathPrefix(oldTarget, oldPrefix, newPrefix);
             let newStoredLabel = newTarget;
-            if (link.relative && isStrictDescendant(newTarget, newSourceLabel)) {
-                newStoredLabel = "/" + splitPath(newTarget).slice(splitPath(newSourceLabel).length).join("/");
+            if (link.relative) {
+                if (!oldTarget) {
+                    conflicts.push('A moved note contains a relative link that goes above the workspace root.');
+                    continue;
+                }
+                if (resolveEmbeddedLabel(link, newSourceLabel) === newTarget) {
+                    newStoredLabel = link.label;
+                } else if (splitPath(newSourceLabel)[0] === splitPath(newTarget)[0]) {
+                    newStoredLabel = relativeEmbeddedLabel(newSourceLabel, newTarget) ?? newTarget;
+                }
             }
-            const newText = replaceLinkTarget(link.text, newStoredLabel);
+            const newText = newStoredLabel === link.label ? link.rawText : replaceLinkTarget(link.text, newStoredLabel);
+            const rewritten = parseEmbeddedLinks(newText)[0];
+            if (!rewritten || resolveEmbeddedLabel(rewritten, newSourceLabel) !== newTarget) {
+                conflicts.push(`Cannot preserve the destination of a link in “${block.title}”.`);
+            }
             const oldText = link.rawText;
             const context = lineContext(content, link.from, link.to, newText);
             referenceImpacts.push({
@@ -243,7 +258,7 @@ export function applySafeRelabelPlan(blocks: RelabelBlockInput[], plan: SafeRela
         impacts.push(impact);
         impactsByBlock.set(impact.blockId, impacts);
     }
-    return blocks.map(block => {
+    const planned = blocks.map(block => {
         let content = block.content || "";
         for (const impact of (impactsByBlock.get(block.id) || []).sort((a, b) => b.from - a.from)) {
             if (content.slice(impact.from, impact.to) === impact.oldText) {
@@ -251,5 +266,42 @@ export function applySafeRelabelPlan(blocks: RelabelBlockInput[], plan: SafeRela
             }
         }
         return { ...block, label: labels.get(block.id) || block.label, content };
+    });
+    if (plan.historyRestore === undefined) return planned;
+    const { expected, desired } = plan.historyRestore || {};
+    const valid = (items: unknown): items is RelabelBlockInput[] => Array.isArray(items) && items.every(item =>
+        item && typeof item.id === 'string' && typeof item.title === 'string' &&
+        typeof item.label === 'string' && typeof item.content === 'string');
+    if (!valid(expected) || !valid(desired) || expected.length !== desired.length ||
+        new Set(expected.map(block => block.id)).size !== expected.length ||
+        new Set(desired.map(block => block.id)).size !== desired.length) {
+        throw new Error('Invalid rename history snapshots.');
+    }
+    const originals = new Map(blocks.map(block => [block.id, block]));
+    const results = new Map(planned.map(block => [block.id, block]));
+    const snapshots = new Map(desired.map(block => [block.id, block]));
+    const expectedIds = new Set(expected.map(block => block.id));
+    for (const before of expected) {
+        const current = originals.get(before.id);
+        const after = snapshots.get(before.id);
+        if (!current || current.title !== before.title || current.label !== before.label || current.content !== before.content) {
+            throw new Error('A note affected by this rename changed. Review it before trying again.');
+        }
+        // Combined title/label edits replay together. The label must still be
+        // the result of the freshly computed structural transformation.
+        if (!after || validateBlockTitle(after.title) || normalizeBlockTitle(after.title) !== after.title ||
+            after.label !== results.get(before.id)?.label) {
+            throw new Error('The rename history no longer matches this transformation.');
+        }
+    }
+    for (const before of blocks) {
+        const after = results.get(before.id)!;
+        if ((before.label !== after.label || before.content !== after.content) && !expectedIds.has(before.id)) {
+            throw new Error('This rename now affects another note. Review it before trying again.');
+        }
+    }
+    return planned.map(block => {
+        const snapshot = snapshots.get(block.id);
+        return snapshot ? { ...block, title: snapshot.title, content: snapshot.content } : block;
     });
 }

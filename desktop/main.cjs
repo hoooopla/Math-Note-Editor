@@ -367,7 +367,7 @@ async function createWindow() {
   mainWindow.webContents.on('context-menu', async (_event, params) => {
     let selectedSpelling = null;
     const word = params.selectionText?.trim();
-    if (params.isEditable && params.spellcheckEnabled && !params.misspelledWord &&
+    if (params.isEditable && mainWindow.webContents.session.spellCheckerEnabled && !params.misspelledWord &&
         word && /^[\p{L}][\p{L}\p{M}'’-]*$/u.test(word) && word.length <= 80) {
       try {
         selectedSpelling = await mainWindow.webContents.executeJavaScript(

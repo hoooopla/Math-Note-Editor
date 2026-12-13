@@ -1,5 +1,38 @@
 import { expect, test } from 'playwright/test';
 
+test('direct-folder relabel history restores exact source and refuses an external edit before any write', async ({ page }) => {
+    await page.goto('/');
+    const result = await page.evaluate(async () => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        const root = await (navigator.storage as any).getDirectory() as FileSystemDirectoryHandle;
+        const directory = await root.getDirectoryHandle('history-relabel', { create: true });
+        const write = async (file: FileSystemFileHandle, text: string) => {
+            const writer = await file.createWritable(); await writer.write(text); await writer.close();
+        };
+        const original = '---\nid: relabel-history\ntitle: Before title\nlabel: Geometry/Manifold/Example\n---\n[[@../Definition || manifold∨]]';
+        const file = await directory.getFileHandle('Stable name.md', { create: true });
+        await write(file, original);
+        Object.defineProperty(window, 'showDirectoryPicker', { configurable: true, value: async () => directory });
+        if (!await api.connectLocalFS()) throw new Error('Folder did not connect');
+        const moved = await api.commitRelabel(await api.previewRelabel('Geometry/Manifold/Example', 'Geometry/Metric/Example'));
+        const inverse = await api.previewRelabel('Geometry/Metric/Example', 'Geometry/Manifold/Example');
+        inverse.historyRestore = { expected: moved.updatedBlocks, desired: moved.previousBlocks! };
+        await api.commitRelabel(inverse);
+        const restored = await api.loadBlockContent('relabel-history');
+        const forward = await api.previewRelabel('Geometry/Manifold/Example', 'Geometry/Metric/Example');
+        forward.historyRestore = { expected: moved.previousBlocks!, desired: moved.updatedBlocks };
+        const external = (await (await file.getFile()).text()).replace('manifold∨', 'external∨');
+        await write(file, external);
+        let rejected = false;
+        try { await api.commitRelabel(forward); } catch { rejected = true; }
+        return { restored, rejected, current: await (await file.getFile()).text(), external };
+    });
+    expect(result.restored).toMatchObject({ title: 'Before title', label: 'Geometry/Manifold/Example', content: '[[@../Definition || manifold∨]]' });
+    expect(result.rejected).toBe(true);
+    expect(result.current).toBe(result.external);
+});
+
 test('a direct-folder failed save survives reload and can only be copied safely', async ({ page }) => {
     await page.route('**/api/blocks?metaOnly=true', route => route.abort());
     await page.addInitScript(() => {

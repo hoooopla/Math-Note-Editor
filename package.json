@@ -4,7 +4,7 @@
   "description": "A local-first, block-based mathematical note editor.",
   "author": "Math Note Editor contributors",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.2",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

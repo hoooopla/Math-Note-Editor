@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { useStore } from "../../store";
 import { MathTitle } from "../../components/MathTitle";
 import { parentLabelFacet } from "./embedded-block-plugin";
-import { encodeEmbeddedLabel, findActiveEmbeddedTarget } from "../embedded-link-syntax";
+import { encodeEmbeddedLabel, findActiveEmbeddedTarget, resolveEmbeddedLabel, relativeEmbeddedLabel } from "../embedded-link-syntax";
 import { normalizeBlockLabel, validateBlockMetadata } from "../label-policy";
 import { splitPath } from "../utils/path";
 import { parseMathExplanations } from "./math-tooltip-syntax";
@@ -71,7 +71,8 @@ export function linkCompletion(context: CompletionContext): CompletionResult | n
     const options: Completion[] = [];
 
     const isRelative = activeTarget.relative;
-    const fullQueryLabel = isRelative ? parentLabel + queryLabel : queryLabel;
+    const upwardPrefix = isRelative ? queryLabel.match(/^(?:\.\.\/)+/)?.[0] : undefined;
+    const fullQueryLabel = resolveEmbeddedLabel(activeTarget, parentLabel);
     
     const exactMatch = !!store.blockIdByLabel[fullQueryLabel];
     const normalizedCreateLabel = normalizeBlockLabel(fullQueryLabel);
@@ -83,7 +84,7 @@ export function linkCompletion(context: CompletionContext): CompletionResult | n
     // search creation and retain it as the initial title. Only relative syntax
     // intentionally supplies parent-path context that should be omitted.
     const newTitle = isRelative ? (relativeTitle || normalizedCreateLabel) : normalizedCreateLabel;
-    if (queryLabel.trim().length > 0 && queryLabel !== "/" && !exactMatch && !validateBlockMetadata(newTitle, normalizedCreateLabel)) {
+    if (fullQueryLabel && queryLabel.trim().length > 0 && queryLabel !== "/" && !exactMatch && !validateBlockMetadata(newTitle, normalizedCreateLabel)) {
         const applyText = encodeEmbeddedLabel(queryLabel, { relative: isRelative });
 
         options.push({
@@ -123,9 +124,11 @@ export function linkCompletion(context: CompletionContext): CompletionResult | n
     const matches = store.blockOrder.flatMap(id => {
         const block = store.blocksById[id];
         if (!block) return [];
-        const relativeText = parentLabel && block.label.startsWith(parentLabel + "/")
-            ? block.label.slice(parentLabel.length) : null;
+        const relativeText = upwardPrefix
+            ? relativeEmbeddedLabel(parentLabel, block.label)
+            : parentLabel && block.label.startsWith(parentLabel + "/") ? block.label.slice(parentLabel.length) : null;
         if (isRelative && !relativeText) return [];
+        if (upwardPrefix && !relativeText?.startsWith(upwardPrefix)) return [];
         const searchableLabel = isRelative ? relativeText! : block.label;
         if (queryLabel && !searchableLabel.toLowerCase().includes(queryLabel.toLowerCase()) &&
             !block.title.toLowerCase().includes(queryLabel.toLowerCase())) return [];

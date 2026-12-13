@@ -6,7 +6,7 @@ const hoverDelay = 350;
 const viewportPadding = 8;
 const borderGap = 10;
 
-type BorderHint = { body: HTMLElement; x: number; y: number; title: string; original?: string };
+type BorderHint = { body: HTMLElement; x: number; y: number; title: string; label: string; original?: string };
 
 export function EmbeddedBorderTooltip() {
     const [hint, setHint] = useState<BorderHint | null>(null);
@@ -48,7 +48,8 @@ export function EmbeddedBorderTooltip() {
                     dismiss();
                     return;
                 }
-                setHint({ body, ...point, title: body.dataset.embedBorderTitle, original: body.dataset.embedBorderOriginal });
+                setHint({ body, ...point, title: body.dataset.embedBorderTitle,
+                    label: body.dataset.embedBorderLabel || '', original: body.dataset.embedBorderOriginal });
             }, hoverDelay);
         };
         const leave = (event: PointerEvent) => {
@@ -103,6 +104,7 @@ export function EmbeddedBorderTooltip() {
             className="pointer-events-none fixed z-[70] max-w-[min(16rem,calc(100vw-1rem))] select-none overflow-hidden rounded-md border border-outline bg-surface px-2.5 py-1.5 text-sm leading-snug text-primary [overflow-wrap:anywhere]">
             <MathTitle text={hint.title} className="font-semibold" />
             {hint.original && <div className="mt-0.5 text-xs text-secondary"><MathTitle text={hint.original} /></div>}
+            {hint.label && <div data-testid="embedded-border-label" className="mt-1 border-t border-outline pt-1 font-mono text-xs text-secondary"><bdi dir="ltr">{hint.label}</bdi></div>}
         </div>, document.body
     );
 }

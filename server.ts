@@ -1042,14 +1042,18 @@ app.post("/api/relabel/commit", async (req, res) => {
                 plan
             });
         }
-        const planned = applySafeRelabelPlan(blocks, plan);
+        plan.historyRestore = req.body.historyRestore;
+        let planned;
+        try { planned = applySafeRelabelPlan(blocks, plan); }
+        catch (error) { return res.status(409).json({ error: String(error) }); }
         const updatedBlocks: BlockData[] = [];
         for (let index = 0; index < blocks.length; index++) {
             const before = blocks[index];
             const after = planned[index];
-            if (before.label === after.label && before.content === after.content) continue;
+            if (before.title === after.title && before.label === after.label && before.content === after.content) continue;
             updatedBlocks.push({
                 ...before,
+                title: after.title,
                 label: after.label,
                 content: after.content,
                 references: computeReferences(after.content || ""),

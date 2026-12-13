@@ -385,9 +385,36 @@ function updateParsedRanges(value: ParsedRange[], tr: Transaction): ParsedRange[
     return mapped;
 }
 
+// Reopening an unchanged embed can reuse syntax positions. Cache only initial
+// parses, so typing does not populate this with every historical source.
+const initialRangeCache = new Map<string, ParsedRange[]>();
+let initialRangeCacheChars = 0;
+const MAX_INITIAL_RANGE_CACHE_CHARS = 1_000_000;
+
+function initialParsedRanges(state: EditorState): ParsedRange[] {
+    const text = state.doc.toString();
+    const closers = state.field(autoClosingDollarField);
+    if (closers.size || text.length < 1000 || text.length > 500_000) return parseRanges(text, closers);
+    const cached = initialRangeCache.get(text);
+    if (cached) {
+        initialRangeCache.delete(text);
+        initialRangeCache.set(text, cached);
+        return cached.map(range => ({ ...range }));
+    }
+    const ranges = parseRanges(text, closers);
+    initialRangeCache.set(text, ranges);
+    initialRangeCacheChars += text.length;
+    while (initialRangeCache.size > 8 || initialRangeCacheChars > MAX_INITIAL_RANGE_CACHE_CHARS) {
+        const oldest = initialRangeCache.keys().next().value!;
+        initialRangeCacheChars -= oldest.length;
+        initialRangeCache.delete(oldest);
+    }
+    return ranges.map(range => ({ ...range }));
+}
+
 export const parsedRangesField = StateField.define<ParsedRange[]>({
     create(state) {
-        return parseRanges(state.doc.toString(), state.field(autoClosingDollarField));
+        return initialParsedRanges(state);
     },
     update(value, tr) {
         if (tr.docChanged) {
@@ -443,9 +470,23 @@ function tikzImage(src: string, source: string, preview = false, onLoad?: () => 
     return image;
 }
 
+const renderedKatexCache = new Map<string, string>();
+let renderedKatexCacheChars = 0;
+
 function renderExplainedKatex(text: string, dom: HTMLElement, displayMode: boolean, macros: Record<string, string>,
     throwOnError = true, recoveryId?: string) {
     const prepared = prepareExplainedMath(text);
+    // Explanation markers have per-render identities. Reuse only ordinary
+    // successful KaTeX output, with macros and display style in its key.
+    const cacheKey = throwOnError && !recoveryId && !prepared.explanations.length
+        ? JSON.stringify([text, displayMode, macros]) : null;
+    const cached = cacheKey === null ? undefined : renderedKatexCache.get(cacheKey);
+    if (cached !== undefined) {
+        renderedKatexCache.delete(cacheKey!);
+        renderedKatexCache.set(cacheKey!, cached);
+        dom.innerHTML = cached;
+        return prepared;
+    }
     const allowed = new Set(prepared.explanations.map(item => item.id));
     katex.render(prepared.tex, dom, {
         displayMode,
@@ -462,6 +503,16 @@ function renderExplainedKatex(text: string, dom: HTMLElement, displayMode: boole
         },
         strict: code => code === 'htmlExtension' ? 'ignore' : 'warn'
     });
+    if (cacheKey !== null && dom.innerHTML.length < 128_000) {
+        const html = dom.innerHTML;
+        renderedKatexCache.set(cacheKey, html);
+        renderedKatexCacheChars += cacheKey.length + html.length;
+        while (renderedKatexCache.size > 256 || renderedKatexCacheChars > 2_000_000) {
+            const oldest = renderedKatexCache.keys().next().value!;
+            renderedKatexCacheChars -= oldest.length + renderedKatexCache.get(oldest)!.length;
+            renderedKatexCache.delete(oldest);
+        }
+    }
     return prepared;
 }
 

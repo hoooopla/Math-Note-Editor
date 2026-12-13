@@ -9,9 +9,8 @@ interface PanelScrollState {
     handleUserIntent: () => void;
     handleWheel: (event: WheelEvent) => void;
     expectedProgrammaticScrollTop: number | null;
-    wheelDirection: -1 | 0 | 1;
-    lastWheelDelta: number;
-    wheelStepPending: boolean;
+    pendingWheelInput: number[];
+    preciseWheelInput: boolean;
     lastWheelAt: number;
     wheelAnchor: { element: HTMLElement; documentTop: number; text: string | null } | null;
     stabilizationFrame: number | null;
@@ -23,6 +22,58 @@ interface PanelScrollState {
 }
 
 const panelStates = new WeakMap<HTMLElement, PanelScrollState>();
+
+function appendWheelInput(steps: number[], movement: number) {
+    if (movement === 0) return;
+    if (steps.length && Math.sign(steps[steps.length - 1]) === Math.sign(movement)) steps[steps.length - 1] += movement;
+    else steps.push(movement);
+}
+
+function clampPendingInputAtBoundary(panel: HTMLElement, state: PanelScrollState) {
+    const maximum = Math.max(0, panel.scrollHeight - panel.clientHeight);
+    if (state.lastScrollTop > 0.5 && state.lastScrollTop < maximum - 0.5) return;
+    // Input blocked by a document edge must not oppose the next reversal.
+    // Preserve the intermediate path: an inward step followed by an oversized
+    // outward step may be delivered separately or cancel at the boundary.
+    let position = Math.max(0, Math.min(maximum, state.lastScrollTop));
+    const steps: number[] = [];
+    for (const movement of state.pendingWheelInput) {
+        const next = Math.max(0, Math.min(maximum, position + movement));
+        appendWheelInput(steps, next - position);
+        position = next;
+    }
+    state.pendingWheelInput = steps;
+}
+
+// Scroll events need not pair one-to-one with wheel events. Keep the pending
+// path, including reversals, so both an intermediate step and its coalesced net
+// movement are allowed. Merge adjacent steps to keep ordinary gestures small.
+function pendingWheelBounds(steps: number[]) {
+    let position = 0, min = 0, max = 0;
+    for (const step of steps) {
+        position += step;
+        min = Math.min(min, position);
+        max = Math.max(max, position);
+    }
+    return { min, max };
+}
+
+function consumeWheelInput(state: PanelScrollState, movement: number) {
+    if (Math.abs(movement) < 0.000001) return;
+    let position = 0;
+    for (let index = 0; index < state.pendingWheelInput.length; index++) {
+        const next = position + state.pendingWheelInput[index];
+        if (movement >= Math.min(position, next) - 0.5 && movement <= Math.max(position, next) + 0.5) {
+            // Consume the earliest matching prefix. Later input may still be
+            // delivered separately, even when the newest wheel reversed it.
+            const remainder = next - Math.max(Math.min(position, next), Math.min(Math.max(position, next), movement));
+            state.pendingWheelInput.splice(0, index + 1);
+            if (Math.abs(remainder) >= 0.000001) state.pendingWheelInput.unshift(remainder);
+            return;
+        }
+        position = next;
+    }
+}
 
 function wheelAnchorDocumentTop(panel: HTMLElement, state: PanelScrollState) {
     const anchor = state.wheelAnchor;
@@ -65,6 +116,7 @@ function writePanelScrollPosition(panel: HTMLElement, state: PanelScrollState, s
     // position may emit no subsequent scroll event to update this state.
     state.expectedProgrammaticScrollTop = panel.scrollTop;
     state.lastScrollTop = panel.scrollTop;
+    clampPendingInputAtBoundary(panel, state);
     rememberWheelAnchorPosition(panel, state);
 }
 
@@ -88,10 +140,9 @@ function ensurePanelState(panel: HTMLElement): PanelScrollState {
         handleUserIntent: () => undefined,
         handleWheel: () => undefined,
         expectedProgrammaticScrollTop: null,
-        wheelDirection: 0,
-        lastWheelDelta: 0,
-        wheelStepPending: false,
-        lastWheelAt: 0,
+        pendingWheelInput: [],
+        preciseWheelInput: true,
+        lastWheelAt: -Infinity,
         wheelAnchor: null,
         stabilizationFrame: null,
         stabilizationAnchor: null,
@@ -156,23 +207,51 @@ function ensurePanelState(panel: HTMLElement): PanelScrollState {
         state.userScrollVersion += 1;
         state.userIntentVersion += 1;
         state.expectedProgrammaticScrollTop = null;
-        state.wheelDirection = 0;
-        state.lastWheelDelta = 0;
-        state.wheelStepPending = false;
+        state.pendingWheelInput = [];
+        state.preciseWheelInput = true;
+        state.lastWheelAt = -Infinity;
         state.wheelAnchor = null;
     };
     state.handleWheel = event => {
         cancelStabilization();
+        if (event.ctrlKey || !Number.isFinite(event.deltaY)) {
+            state.handleUserIntent();
+            return;
+        }
+        if (event.deltaY === 0) return;
         state.userScrollVersion += 1;
         state.userIntentVersion += 1;
         state.expectedProgrammaticScrollTop = null;
-        state.wheelDirection = event.deltaY < 0 ? -1 : event.deltaY > 0 ? 1 : 0;
-        state.lastWheelDelta = event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
-            ? event.deltaY
-            : event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 24 : panel.clientHeight);
-        state.wheelStepPending = true;
-        state.lastWheelAt = performance.now();
-        state.wheelAnchor = captureWheelAnchor(panel);
+        const now = performance.now();
+        // A long renderer task can delay scroll notification past the idle
+        // window. Preserve its input when the compositor has already moved.
+        if (now - state.lastWheelAt > 700 && Math.abs(panel.scrollTop - state.lastScrollTop) <= 0.5) {
+            state.pendingWheelInput = [];
+            state.preciseWheelInput = true;
+            state.wheelAnchor = null;
+        }
+        state.lastWheelAt = now;
+        if (Math.abs(panel.scrollTop - state.lastScrollTop) <= 0.5) clampPendingInputAtBoundary(panel, state);
+        // Line/page units have browser-specific pixel distances. An unusually
+        // long unconsumed reversal sequence is similarly ambiguous. In either
+        // case keep idle stabilization, but do not guess a movement limit.
+        if (event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) state.preciseWheelInput = false;
+        if (state.preciseWheelInput) {
+            const steps = state.pendingWheelInput;
+            appendWheelInput(steps, event.deltaY);
+            if (steps.length > 256) {
+                state.pendingWheelInput = [];
+                state.preciseWheelInput = false;
+            }
+        }
+        // Reuse a still-visible anchor without resetting its layout baseline
+        // on every wheel event. Hit-testing a large nested tree can force work.
+        const anchor = state.wheelAnchor;
+        const rect = anchor?.element.getBoundingClientRect();
+        const viewport = panel.getBoundingClientRect();
+        if (wheelAnchorDocumentTop(panel, state) === null || !rect || rect.bottom <= viewport.top || rect.top >= viewport.bottom) {
+            state.wheelAnchor = captureWheelAnchor(panel);
+        }
     };
     state.handleScroll = () => {
         const nextScrollTop = panel.scrollTop;
@@ -182,6 +261,7 @@ function ensurePanelState(panel: HTMLElement): PanelScrollState {
         if (wasExpectedProgrammaticScroll) {
             state.expectedProgrammaticScrollTop = null;
             state.lastScrollTop = nextScrollTop;
+            clampPendingInputAtBoundary(panel, state);
             rememberWheelAnchorPosition(panel, state);
             return;
         }
@@ -198,54 +278,27 @@ function ensurePanelState(panel: HTMLElement): PanelScrollState {
         // perfectly still. Judge motion relative to the same visible content,
         // preserving valid compensation instead of turning it into a jump.
         const visualScrollDelta = scrollDelta - layoutDelta;
-        // CodeMirror can redistribute measured block heights without changing
-        // the document's total height. Chromium may surface that as a scroll
-        // step opposite to the current wheel/trackpad gesture. Reject only
-        // that contradictory step; a new wheel event immediately changes the
-        // allowed direction, and keyboard/programmatic movement is untouched.
-        if (wheelIsActive && state.wheelDirection !== 0 && Math.abs(visualScrollDelta) > 0.5
-            && Math.sign(visualScrollDelta) !== state.wheelDirection) {
-            writePanelScrollPosition(panel, state, state.lastScrollTop + layoutDelta);
-            return;
-        }
-        // A viewport remeasurement may be delivered as one large scroll in
-        // the *same* direction as the gesture (for example -415 after a -28
-        // wheel step). Direction-only protection cannot distinguish that from
-        // intent. Bound a single event to the active wheel step when it is far
-        // outside any plausible browser multiplier.
-        const maximumPlausibleWheelStep = Math.max(120, Math.abs(state.lastWheelDelta) * 3);
-        if (wheelIsActive && state.wheelDirection !== 0 && Math.abs(visualScrollDelta) > maximumPlausibleWheelStep) {
-            // If an ordinary scroll event already consumed this wheel step,
-            // lastScrollTop is the intended position and the later large event
-            // is purely a layout correction. If it has not, preserve exactly
-            // one wheel step while rejecting the extra displacement.
-            const intended = Math.max(
-                0,
-                Math.min(
-                    state.lastScrollTop + layoutDelta + (state.wheelStepPending ? state.lastWheelDelta : 0),
-                    panel.scrollHeight - panel.clientHeight
-                )
-            );
-            state.wheelStepPending = false;
-            writePanelScrollPosition(panel, state, intended);
+        const { min, max } = pendingWheelBounds(state.pendingWheelInput);
+        if (wheelIsActive && state.preciseWheelInput && anchorTop !== null &&
+            (visualScrollDelta < min - 0.5 || visualScrollDelta > max + 0.5)) {
+            // Only correct movement the same unchanged visual anchor proves
+            // is outside *all* pending input. DOM recycling can invalidate the
+            // anchor; missing evidence must not reject a real gesture.
+            const intendedMovement = Math.max(min, Math.min(max, visualScrollDelta));
+            consumeWheelInput(state, intendedMovement);
+            writePanelScrollPosition(panel, state, state.lastScrollTop + layoutDelta + intendedMovement);
             return;
         }
         state.expectedProgrammaticScrollTop = null;
-        if (wheelIsActive && state.wheelDirection !== 0 && Math.abs(visualScrollDelta) > 0.5
-            && Math.sign(visualScrollDelta) === state.wheelDirection) {
-            // A plausible movement in the wheel direction consumes the step
-            // even if an older anchor transaction happened to predict the
-            // same position.
-            state.wheelStepPending = false;
-        }
+        if (wheelIsActive) consumeWheelInput(state, visualScrollDelta);
         // Scroll events caused by an anchor correction must not invalidate that
         // same transaction. Every other movement is user or browser intent and
         // cancels pending corrections in either direction.
         if (!wasExpectedProgrammaticScroll && Math.abs(nextScrollTop - state.lastScrollTop) > 0.5) {
             state.userScrollVersion += 1;
-            state.wheelStepPending = false;
         }
         state.lastScrollTop = nextScrollTop;
+        clampPendingInputAtBoundary(panel, state);
         rememberWheelAnchorPosition(panel, state);
         if (!state.scrolling) {
             state.scrolling = true;

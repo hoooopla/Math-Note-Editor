@@ -15,7 +15,7 @@ import { invalidateImageAsset, resetImageResourceWorkspace } from '../lib/editor
 import { normalizeEditorSettings, validateEditorSettings } from '../lib/settings-validation';
 import { googleDriveWorkspace } from '../lib/google-drive-workspace';
 import { discardRecoveryDraft, getLocalRecoveryDraft, loadRecoveryDrafts, saveRecoveryDraft, type RecoveryDraft, type RecoveryWorkspace } from '../lib/draft-recovery';
-import { continuousEditorEdits, readHistorySelection, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelectionRestore } from '../lib/editor-history-selection';
+import { historyEditorKey, continuousEditorEdits, readHistorySelection, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelectionRestore } from '../lib/editor-history-selection';
 
 /** Native reload must keep the frame alive until these writes finish. */
 export function hasPendingWorkspaceWrites() {
@@ -173,6 +173,7 @@ const failedBlockSaves = new Map<string, unknown>();
 const blockSaveChains = new Map<string, Promise<void>>();
 const pendingBlockLabels = new Set<string>();
 let workspaceGeneration = 0;
+let localEditRevision = 0;
 let assetMoveInProgress = false;
 let workspaceSwitchInProgress = false;
 const undoEntries: HistoryEntry[] = [];
@@ -395,6 +396,59 @@ async function replayHistory(direction: HistoryDirection) {
   const initialSelection = pendingSelection?.selection || (initialOrigin && readHistorySelection(initialOrigin));
   const editor = entry.kind === 'edit' && entry.field === 'content' ? entry.editor
     : entry.kind === 'create' ? entry.linkedEdit?.editor : undefined;
+  // Ordinary edits in the focused occurrence replay locally. Serial saves
+  // retain revision checks, while subsequent keyboard input remains editable.
+  if (entry.kind === 'edit' && entry.field === 'content' && editor &&
+      initialOrigin && historyEditorKey(initialOrigin) === historyEditorKey(editor.origin) &&
+      readHistorySelection(editor.origin) && !initial.viewOnlyBlocks[editor.origin.tabId]) {
+    const expected = direction === 'undo' ? entry.after : entry.before;
+    const replacement = direction === 'undo' ? entry.before : entry.after;
+    if (initial.blocksById[entry.id]?.content === expected) {
+      historyReplayInProgress = true;
+      try {
+        initial.updateBlock(entry.id, { content: replacement });
+        source.pop();
+        destination.push(entry);
+        forceHistoryBoundary = true;
+        useStore.setState(state => ({ historyState: {
+          ...state.historyState, busy: false,
+          undoLabel: undoEntries.length ? historyLabel(undoEntries[undoEntries.length - 1]) : undefined,
+          redoLabel: redoEntries.length ? historyLabel(redoEntries[redoEntries.length - 1]) : undefined,
+          replayRevision: state.historyState.replayRevision + 1,
+          selectionRestore: { origin: editor.origin, selection: direction === 'undo' ? editor.before : editor.after }
+        } }));
+      } finally { historyReplayInProgress = false; }
+      const replayRevision = useStore.getState().historyState.replayRevision;
+      const editRevision = localEditRevision;
+      const generation = workspaceGeneration;
+      void useStore.getState().flushBlock(entry.id).then(() => {
+        const failure = failedBlockSaves.get(entry.id);
+        if (failure) throw failure;
+      }).catch(error => {
+        // Roll back only this untouched replay. A later edit owns the current
+        // draft and must survive a persistence failure.
+        const state = useStore.getState();
+        if (generation !== workspaceGeneration) return;
+        if (state.historyState.replayRevision === replayRevision && localEditRevision === editRevision &&
+            state.blocksById[entry.id]?.content === replacement && destination.at(-1) === entry) {
+          historyReplayInProgress = true;
+          try {
+            state.updateBlock(entry.id, { content: expected });
+            destination.pop(); source.push(entry);
+            updateHistoryState();
+            useStore.setState(current => ({ historyState: { ...current.historyState,
+              replayRevision: current.historyState.replayRevision + 1,
+              selectionRestore: initialSelection && state.activeTab === editor.origin.tabId &&
+                state.activeBlockId === editor.origin.blockId && state.activeOccurrenceKey === editor.origin.occurrenceKey
+                ? { origin: editor.origin, selection: initialSelection } : undefined
+            } }));
+          } finally { historyReplayInProgress = false; }
+        }
+        if (failedBlockSaves.get(entry.id) === error) useStore.setState({ persistenceError: errorMessage(error) });
+      });
+      return;
+    }
+  }
   useStore.setState(state => ({ historyState: { ...state.historyState, busy: true }, historyRequest: null }));
   historyReplayInProgress = true;
   let rollback: (() => Promise<void>) | null = null;
@@ -475,15 +529,12 @@ async function replayHistory(direction: HistoryDirection) {
       const newPrefix = direction === 'undo' ? entry.oldPrefix : entry.newPrefix;
       const plan = await store.previewRelabel(oldPrefix, newPrefix);
       if (plan.conflicts.length) throw new Error(plan.conflicts.join(' '));
-      await store.commitRelabel(plan);
       const desired = direction === 'undo' ? entry.before : entry.after;
-      for (const id of entry.ids) {
-        const block = useStore.getState().blocksById[id];
-        if (block && desired[id] && block.title !== desired[id].title) {
-          useStore.getState().updateBlock(id, { title: desired[id].title });
-        }
-      }
-      await useStore.getState().flushPendingSaves();
+      plan.historyRestore = {
+        expected: entry.ids.map(id => expected[id]),
+        desired: entry.ids.map(id => desired[id])
+      };
+      await store.commitRelabel(plan);
     } else {
       const expected = direction === 'undo' ? entry.after : entry.before;
       for (const id of entry.ids) {
@@ -1344,6 +1395,7 @@ export const useStore = create<AppState>((set, get) => ({
           error => set({ persistenceError: `Could not save recovery draft: ${errorMessage(error)}` }));
       } catch (error) { set({ persistenceError: `Could not save recovery draft: ${errorMessage(error)}` }); }
     }
+    localEditRevision += 1;
     dirtyBlockVersions.set(id, (dirtyBlockVersions.get(id) || 0) + 1);
     scheduleBlockSave(id);
   },

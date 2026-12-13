@@ -1,3 +1,4 @@
+import { resolveStoredReference } from "../lib/embedded-link-syntax";
 import React, { useMemo, useRef, useEffect } from 'react';
 import { getOrderedBlocks, useStore } from '../store';
 import { X } from 'lucide-react';
@@ -62,10 +63,7 @@ export function GraphModal({ isOpen, onClose }: { isOpen: boolean, onClose: () =
         blocks.forEach(b => {
             if (b.references && b.references.length > 0) {
                 b.references.forEach(rawRefLabel => {
-                    let refLabel = rawRefLabel.trim();
-                    if (refLabel.startsWith('/')) {
-                        refLabel = b.label + refLabel;
-                    }
+                    const refLabel = resolveStoredReference(rawRefLabel, b.label);
                     // Check if reference exists
                     if (nodes.some(n => n.id === refLabel)) {
                         links.push({

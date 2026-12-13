@@ -4,7 +4,7 @@ import { parseEmbeddedLinks } from "./embedded-link-syntax";
 export function computeReferences(content: string): string[] {
     return Array.from(new Set(
         parseEmbeddedLinks(content)
-            .map(link => link.label.trim())
+            .map(link => !link.relative && link.label.startsWith('../') ? '\\' + link.label : link.label.trim())
             .filter(Boolean)
     ));
 }

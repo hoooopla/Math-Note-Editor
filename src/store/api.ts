@@ -1045,7 +1045,7 @@ export const api: BackendApi = {
             const res = await fetch('/api/relabel/commit', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ oldPrefix: preview.oldPrefix, newPrefix: preview.newPrefix, revision: preview.revision, signature: preview.signature })
+                body: JSON.stringify({ oldPrefix: preview.oldPrefix, newPrefix: preview.newPrefix, revision: preview.revision, signature: preview.signature, historyRestore: preview.historyRestore })
             });
             await requireOk(res, 'Applying tree transformation');
             return await res.json();
@@ -1059,6 +1059,7 @@ export const api: BackendApi = {
                 throw new Error('The workspace changed after this preview. Review it again before confirming.');
             }
             if (current.conflicts.length) throw new Error(current.conflicts.join(' '));
+            current.historyRestore = preview.historyRestore;
             const planned = applySafeRelabelPlan(blocks, current);
             if (api.mode === 'google') {
                 const updatedBlocks: BlockData[] = [];
@@ -1066,9 +1067,10 @@ export const api: BackendApi = {
                     for (let index = 0; index < blocks.length; index++) {
                         const before = blocks[index];
                         const after = planned[index];
-                        if (before.label === after.label && before.content === after.content) continue;
+                        if (before.title === after.title && before.label === after.label && before.content === after.content) continue;
                         updatedBlocks.push(await googleDriveWorkspace.updateBlock({
                             ...before,
+                            title: after.title,
                             label: after.label,
                             content: after.content,
                             references: computeReferences(after.content || ''),
@@ -1092,11 +1094,12 @@ export const api: BackendApi = {
             for (let index = 0; index < blocks.length; index++) {
                 const before = blocks[index];
                 const after = planned[index];
-                if (before.label === after.label && before.content === after.content) continue;
+                if (before.title === after.title && before.label === after.label && before.content === after.content) continue;
                 const file = await getFileLocationByBlockId(before.id);
                 if (!file) throw new Error(`Could not find the file for “${before.title}”.`);
                 const updated: BlockData = {
                     ...before,
+                    title: after.title,
                     label: after.label,
                     content: after.content,
                     references: computeReferences(after.content || ''),

@@ -3,7 +3,7 @@ function editorContextMenuTemplate(params, webContents, selectedSpelling = null,
   const flags = params.editFlags || {};
 
   const misspelledWord = params.misspelledWord || selectedSpelling?.word;
-  if (params.isEditable && params.spellcheckEnabled && misspelledWord) {
+  if (params.isEditable && (params.spellcheckEnabled || selectedSpelling) && misspelledWord) {
     const suggestions = [...new Set(params.misspelledWord ? params.dictionarySuggestions || [] : selectedSpelling?.suggestions || [])].slice(0, 6);
     if (suggestions.length) {
       for (const suggestion of suggestions) {

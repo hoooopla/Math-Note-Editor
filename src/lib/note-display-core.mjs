@@ -1,3 +1,32 @@
+export function splitPath(path) {
+    const dollars = [];
+    for (let index = 0; index < path.length; index++) {
+        if (path[index] !== '$') continue;
+        let backslashes = 0;
+        for (let cursor = index - 1; cursor >= 0 && path[cursor] === '\\'; cursor--) backslashes++;
+        if (backslashes % 2 === 0) dollars.push(index);
+    }
+    if (dollars.length % 2 === 1) dollars.pop();
+    const pairedDollars = new Set(dollars);
+    const result = [];
+    let current = '';
+    let inMath = false;
+    for (let i = 0; i < path.length; i++) {
+        const char = path[i];
+        if (char === '$' && pairedDollars.has(i)) {
+            inMath = !inMath;
+            current += char;
+        } else if (char === '/' && !inMath) {
+            result.push(current);
+            current = '';
+        } else {
+            current += char;
+        }
+    }
+    result.push(current);
+    return result;
+}
+
 // Shared, dependency-free note syntax and title presentation.
 // The editor and the published reader import this file directly.
 export function isEscaped(text, position) {
@@ -28,7 +57,7 @@ function decodeOutsideMathEscapes(text) {
     const outside = syntaxPositions(text);
     let decoded = '';
     for (let i = 0; i < text.length; i++) {
-        if (text[i] === '\\' && outside.has(i) && i + 1 < text.length && '[]|@/∨$\\'.includes(text[i + 1])) decoded += text[++i];
+        if (text[i] === '\\' && outside.has(i) && i + 1 < text.length && '[]|@/.∨$\\'.includes(text[i + 1])) decoded += text[++i];
         else decoded += text[i];
     }
     return decoded.normalize('NFC');
@@ -54,7 +83,7 @@ export function parseEmbeddedText(rawInput) {
         text: rawInput,
         label: decodeOutsideMathEscapes(rawLabel),
         alias: rawAlias === null ? null : decodeOutsideMathEscapes(rawAlias),
-        standout, open, relative: rawLabel.startsWith('/')
+        standout, open, relative: rawLabel.startsWith('/') || rawLabel.startsWith('../')
     };
 }
 
@@ -98,7 +127,16 @@ export function parseEmbeddedLinks(documentText) {
 }
 
 export function resolveEmbeddedLabel(parsed, parentLabel) {
-    return parsed.relative ? parentLabel + parsed.label : parsed.label;
+    if (!parsed.relative) return parsed.label;
+    if (parsed.label.startsWith('/')) return parentLabel + parsed.label;
+    const parts = splitPath(parentLabel);
+    let tail = parsed.label;
+    while (tail.startsWith('../')) {
+        if (!parts.length) return '';
+        parts.pop();
+        tail = tail.slice(3);
+    }
+    return [...parts, ...(tail ? splitPath(tail) : [])].join('/');
 }
 
 export function standoutDisplayTitle(title) {
@@ -139,4 +177,14 @@ export function splitMathTitle(text) {
     }
     pushText(text.slice(current));
     return segments;
+}
+
+// Generate the shortest traversal from a note label, preserving math segments.
+export function relativeEmbeddedLabel(source, target) {
+    const a = splitPath(source), b = splitPath(target);
+    let common = 0;
+    while (common < a.length && common < b.length && a[common] === b[common]) common++;
+    if (source === target) return null;
+    if (common === a.length) return '/' + b.slice(common).join('/');
+    return '../'.repeat(a.length - common) + b.slice(common).join('/');
 }

@@ -76,9 +76,10 @@ export function encodeEmbeddedLabel(label: string, options: { relative?: boolean
         const isStructuralPair = (character === "|" && (label[index - 1] === "|" || label[index + 1] === "|")) ||
             (character === "[" && (label[index - 1] === "[" || label[index + 1] === "[")) ||
             (character === "]" && (label[index - 1] === "]" || label[index + 1] === "]"));
+        const absoluteParentPath = index === 0 && label.startsWith("../") && !options.relative;
         const isSpecialEdge = (index === 0 && (character === "@" || character === "/")) ||
             (index === label.length - 1 && (character === "∨" || character === "]"));
-        if (character === "\\" || character === "$" || isStructuralPair || isSpecialEdge) encoded += "\\";
+        if (character === "\\" || character === "$" || isStructuralPair || isSpecialEdge || absoluteParentPath) encoded += "\\";
         encoded += character;
     }
     const withRelativeMarker = options.relative ? encoded.replace(/^\\?\//, "/") : encoded;
@@ -176,4 +177,11 @@ export function findActiveEmbeddedTarget(
         relative: parsed.relative,
         standout: rawText.startsWith("@")
     };
+}
+
+export { relativeEmbeddedLabel } from "./note-display-core.mjs";
+
+export function resolveStoredReference(label: string, sourceLabel: string): string {
+    if (label.startsWith('\\../')) return label.slice(1);
+    return resolveEmbeddedLabel({ label, relative: label.startsWith('/') || label.startsWith('../') }, sourceLabel);
 }

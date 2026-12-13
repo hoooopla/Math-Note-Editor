@@ -1,3 +1,4 @@
+import { resolveStoredReference } from "./embedded-link-syntax";
 import type { BlockData } from "../store";
 import { splitPath } from "./utils/path";
 
@@ -65,7 +66,7 @@ export function buildBlockMapModel(blocks: BlockData[]): BlockMapModel {
     for (const node of mutable.values()) {
         const mentionCount = new Map<string, number>();
         for (const rawReference of node.references || []) {
-            const targetLabel = rawReference.startsWith("/") ? node.label + rawReference : rawReference;
+            const targetLabel = resolveStoredReference(rawReference, node.label);
             const targetId = uniqueIdByLabel.get(targetLabel);
             if (!targetId) {
                 if (duplicateLabels.has(targetLabel)) {

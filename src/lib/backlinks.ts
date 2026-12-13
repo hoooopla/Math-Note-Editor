@@ -1,5 +1,5 @@
 import type { BlockData } from "../store";
-import { parseEmbeddedLinks, resolveEmbeddedLabel } from "./embedded-link-syntax";
+import { parseEmbeddedLinks, resolveStoredReference, resolveEmbeddedLabel } from "./embedded-link-syntax";
 
 export interface BacklinkOccurrence {
     from: number;
@@ -12,7 +12,7 @@ export function buildBacklinkIndex(blocks: BlockData[]): Record<string, string[]
     for (const source of blocks) {
         const targets = new Set(
             (source.references || [])
-                .map(label => label.startsWith("/") ? source.label + label : label)
+                .map(label => resolveStoredReference(label, source.label))
                 .filter(Boolean)
         );
         for (const target of targets) {

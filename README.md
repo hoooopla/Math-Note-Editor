@@ -38,6 +38,9 @@ Useful forms:
 [[label || Display name]]   Alias
 [[@label]]                  Standalone section
 [[/child]]                  Relative child label
+[[../definition]]           Sibling of the current block
+[[../]]                     Parent of the current block
+[[../../other/definition]]  Go up two levels, then down
 [[label∨]]                  Open embedded content
 ```
 

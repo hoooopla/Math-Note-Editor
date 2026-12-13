@@ -28,6 +28,9 @@ test('identifies the hovered expanded block without covering it or changing edit
     await page.mouse.move(parent.x + 1, parent.y + 12);
     await expect(hint).toContainText('Proof of');
     await expect(hint).toContainText('Original proof title');
+    const label = hint.getByTestId('embedded-border-label');
+    await expect(label).toHaveText('test:border-parent');
+    expect((await label.boundingBox())!.y).toBeGreaterThan((await hint.getByText('Original proof title').boundingBox())!.y);
     await expect(hint.locator('.katex')).toHaveCount(1);
     await expect(hint).toHaveCSS('pointer-events', 'none');
     const box = (await hint.boundingBox())!;
@@ -35,7 +38,8 @@ test('identifies the hovered expanded block without covering it or changing edit
     expect(await page.evaluate(el => document.activeElement === el, active)).toBe(true);
 
     await page.mouse.move(child.x + 1, child.y + 12);
-    await expect(hint).toHaveText('Nested lemma');
+    await expect(hint).toContainText('Nested lemma');
+    await expect(label).toHaveText('test:border-child');
     await expect(hint).toHaveCount(1);
     await page.mouse.move(child.x + 30, child.y + 12);
     await expect(hint).toHaveCount(0);

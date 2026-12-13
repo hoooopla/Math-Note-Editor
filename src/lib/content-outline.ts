@@ -1,3 +1,4 @@
+import { resolveEmbeddedLabel } from "./embedded-link-syntax";
 import { markdownLanguage } from '@codemirror/lang-markdown';
 import { BlockData } from '../store';
 import { parseEmbeddedLinks } from './embedded-link-syntax';
@@ -75,7 +76,7 @@ export function buildContentOutline(rootId: string, blocksById: Record<string, B
                 (headings.at(-1)?.children || roots).push(node);
                 headings.push(node);
             } else {
-                const label = event.relative ? `${block.label}${event.label}` : event.label;
+                const label = resolveEmbeddedLabel(event, block.label);
                 const targetId = idsByLabel[label];
                 const target = blocksById[targetId];
                 const title = event.alias || target?.title || label;

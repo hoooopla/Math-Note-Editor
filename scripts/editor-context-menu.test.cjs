@@ -46,7 +46,7 @@ test('offers suggestions for a selected misspelling and replaces the selection',
   const inserted = [];
   const added = [];
   const menu = editorContextMenuTemplate({
-    isEditable: true, spellcheckEnabled: true, selectionText: 'properity',
+    isEditable: true, spellcheckEnabled: false, selectionText: 'properity',
     editFlags: editableFlags
   }, {
     insertText: text => inserted.push(text),

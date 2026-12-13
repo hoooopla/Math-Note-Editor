@@ -169,3 +169,195 @@ test(`preserves valid ${layoutDelta}px layout compensation during a ${direction}
     expect(movement.after).toBe(movement.before);
 });
 }
+
+for (const scenario of [
+    { name: 'separately delivered reversal', input: [-100, -100, 5], delivered: [-100, -100, 5], layout: 0 },
+    { name: 'partially coalesced reversals', input: [-100, 50, -100], delivered: [-100, -50], layout: 0 },
+    { name: 'separately delivered alternating directions', input: [-100, 50, -100], delivered: [-100, 50, -100], layout: 0 },
+    { name: 'coalesced input with taller ancestors', input: [-80, -80, -80, -4], delivered: [-244], layout: 207 },
+    { name: 'coalesced input with shorter ancestors', input: [80, 80, 80, 4], delivered: [244], layout: -207 }
+]) {
+    test(`preserves ${scenario.name} while rejecting an extra correction`, async ({ page }) => {
+        await page.goto('/');
+        const movements = await page.evaluate(async scenario => {
+            const moduleUrl = '/src/lib/embedded-scroll-coordinator.ts';
+            const { registerEmbeddedPanelScrollGuard } = await import(moduleUrl);
+            const panel = document.createElement('div');
+            Object.assign(panel.style, { position: 'fixed', top: '0', left: '0', width: '300px', height: '200px', overflow: 'auto', overflowAnchor: 'none' });
+            const above = document.createElement('div'); above.style.height = '2000px';
+            const line = document.createElement('div'); line.className = 'cm-line'; line.textContent = 'Stable source position'; line.style.height = '40px';
+            const below = document.createElement('div'); below.style.height = '6000px';
+            panel.append(above, line, below); document.body.append(panel);
+            const release = registerEmbeddedPanelScrollGuard(panel);
+            const notify = () => panel.dispatchEvent(new Event('scroll'));
+            try {
+                panel.scrollTop = 1950; notify();
+                for (const deltaY of scenario.input) panel.dispatchEvent(new WheelEvent('wheel', { deltaY }));
+                above.style.height = `${2000 + scenario.layout}px`;
+                let expected = 1950;
+                const samples: Array<{ expected: number; actual: number }> = [];
+                for (const [index, movement] of scenario.delivered.entries()) {
+                    expected += movement + (index === 0 ? scenario.layout : 0);
+                    panel.scrollTop = expected; notify();
+                    samples.push({ expected, actual: panel.scrollTop });
+                }
+                const before = panel.scrollTop;
+                panel.scrollTop += 207; notify();
+                samples.push({ expected: before, actual: panel.scrollTop });
+                return samples;
+            } finally { release(); panel.remove(); }
+        }, scenario);
+        for (const movement of movements) expect(movement.actual).toBe(movement.expected);
+    });
+}
+
+for (const deltas of [[-80, -80, -80, -4], [80, 80, 80, 4], [-100, -100, 5], [100, 100, -5]]) {
+    test(`preserves coalesced wheel input across ${deltas.join(', ')}`, async ({ page }) => {
+        await page.goto('/');
+        const movement = await page.evaluate(async deltas => {
+            const moduleUrl = '/src/lib/embedded-scroll-coordinator.ts';
+            const { registerEmbeddedPanelScrollGuard } = await import(moduleUrl);
+            const panel = document.createElement('div');
+            Object.assign(panel.style, { position: 'fixed', top: '0', left: '0', width: '300px', height: '200px', overflow: 'auto', overflowAnchor: 'none' });
+            const above = document.createElement('div'); above.style.height = '2000px';
+            const line = document.createElement('div'); line.className = 'cm-line'; line.textContent = 'Stable reading anchor'; line.style.height = '40px';
+            const below = document.createElement('div'); below.style.height = '6000px';
+            panel.append(above, line, below); document.body.append(panel);
+            const release = registerEmbeddedPanelScrollGuard(panel);
+            try {
+                panel.scrollTop = 1950; panel.dispatchEvent(new Event('scroll'));
+                for (const deltaY of deltas) panel.dispatchEvent(new WheelEvent('wheel', { deltaY }));
+                const expected = 1950 + deltas.reduce((a, b) => a + b, 0);
+                panel.scrollTop = expected; panel.dispatchEvent(new Event('scroll'));
+                return { expected, actual: panel.scrollTop };
+            } finally { release(); panel.remove(); }
+        }, deltas);
+        expect(movement.actual).toBe(movement.expected);
+    });
+}
+
+for (const scenario of [
+    { edge: 'bottom', input: [200, -40], movement: -40 },
+    { edge: 'top', input: [-200, 40], movement: 40 },
+    { edge: 'bottom', input: [-20, 100, -40], movement: -40 },
+    { edge: 'top', input: [20, -100, 40], movement: 40 }
+]) {
+    test(`reverses away from the ${scenario.edge} after clamped input ${scenario.input}`, async ({ page }) => {
+        await page.goto('/');
+        const result = await page.evaluate(async scenario => {
+            const url = '/src/lib/embedded-scroll-coordinator.ts';
+            const { registerEmbeddedPanelScrollGuard } = await import(url);
+            const panel = document.createElement('div');
+            Object.assign(panel.style, { position: 'fixed', top: '0', left: '0', width: '300px', height: '200px', overflow: 'auto', overflowAnchor: 'none' });
+            const spacer = document.createElement('div'); spacer.style.height = '8000px';
+            const line = document.createElement('div'); line.className = 'cm-line'; line.textContent = 'Reading at the edge'; line.style.height = '40px';
+            panel.append(...(scenario.edge === 'top' ? [line, spacer] : [spacer, line])); document.body.append(panel);
+            const release = registerEmbeddedPanelScrollGuard(panel);
+            const notify = () => panel.dispatchEvent(new Event('scroll'));
+            try {
+                panel.scrollTop = scenario.edge === 'top' ? 0 : panel.scrollHeight; notify();
+                const start = panel.scrollTop;
+                for (const deltaY of scenario.input) panel.dispatchEvent(new WheelEvent('wheel', { deltaY }));
+                panel.scrollTop += scenario.movement; notify();
+                return { expected: start + scenario.movement, actual: panel.scrollTop };
+            } finally { release(); panel.remove(); }
+        }, scenario);
+        expect(result.actual).toBe(result.expected);
+    });
+}
+
+test('keeps unreported compositor movement when a rendering stall outlasts the idle window', async ({ page }) => {
+    await page.goto('/');
+    const result = await page.evaluate(async () => {
+        const url = '/src/lib/embedded-scroll-coordinator.ts';
+        const { registerEmbeddedPanelScrollGuard } = await import(url);
+        const panel = document.createElement('div');
+        Object.assign(panel.style, { position: 'fixed', top: '0', left: '0', width: '300px', height: '800px', overflow: 'auto', overflowAnchor: 'none' });
+        const above = document.createElement('div'); above.style.height = '2000px';
+        const line = document.createElement('div'); line.className = 'cm-line'; line.textContent = 'Stable reading anchor'; line.style.height = '40px';
+        const below = document.createElement('div'); below.style.height = '6000px';
+        panel.append(above, line, below); document.body.append(panel);
+        const release = registerEmbeddedPanelScrollGuard(panel);
+        const notify = () => panel.dispatchEvent(new Event('scroll'));
+        try {
+            panel.scrollTop = 1950; notify();
+            panel.dispatchEvent(new WheelEvent('wheel', { deltaY: -244 }));
+            panel.scrollTop -= 244;
+            // The compositor moved, but its scroll event is still queued behind
+            // a long main-thread task when the next wheel event arrives.
+            const until = performance.now() + 720;
+            while (performance.now() < until) { /* deliberate stall */ }
+            panel.dispatchEvent(new WheelEvent('wheel', { deltaY: 5 }));
+            panel.scrollTop += 5; notify();
+            return { expected: 1950 - 244 + 5, actual: panel.scrollTop };
+        } finally { release(); panel.remove(); }
+    });
+    expect(result.actual).toBe(result.expected);
+});
+
+test.describe('high-resolution scrolling', () => {
+    test.use({ deviceScaleFactor: 2 });
+
+test('accumulates fractional wheel input through pixel-rounded scrolling', async ({ page }) => {
+    await page.goto('/');
+    const result = await page.evaluate(async () => {
+        const url = '/src/lib/embedded-scroll-coordinator.ts';
+        const { registerEmbeddedPanelScrollGuard } = await import(url);
+        const panel = document.createElement('div');
+        Object.assign(panel.style, { position: 'fixed', top: '0', left: '0', width: '300px', height: '800px', overflow: 'auto', overflowAnchor: 'none' });
+        const above = document.createElement('div'); above.style.height = '2000px';
+        const line = document.createElement('div'); line.className = 'cm-line'; line.textContent = 'High resolution reading anchor'; line.style.height = '40px';
+        const below = document.createElement('div'); below.style.height = '6000px';
+        panel.append(above, line, below); document.body.append(panel);
+        const release = registerEmbeddedPanelScrollGuard(panel);
+        const notify = () => panel.dispatchEvent(new Event('scroll'));
+        try {
+            panel.scrollTop = 1950; notify();
+            // Wheel input can remain fractional while the browser rounds its
+            // scroll offsets. Four quarter-pixel inputs become one pixel.
+            for (let i = 0; i < 20; i++) {
+                for (let step = 0; step < 4; step++) panel.dispatchEvent(new WheelEvent('wheel', { deltaY: -0.25 }));
+                panel.scrollTop -= 1; notify();
+            }
+            const intended = panel.scrollTop;
+            panel.scrollTop -= 30; notify();
+            return { intended, actual: panel.scrollTop };
+        } finally { release(); panel.remove(); }
+    });
+    expect(result.intended).toBe(1930);
+    expect(result.actual).toBe(result.intended);
+});
+});
+
+test('does not guess pixel limits for line/page wheel input or a recycled anchor', async ({ page }) => {
+    await page.goto('/');
+    const results = await page.evaluate(async () => {
+        const url = '/src/lib/embedded-scroll-coordinator.ts';
+        const { registerEmbeddedPanelScrollGuard } = await import(url);
+        const results: Array<{ expected: number; actual: number }> = [];
+        for (const kind of ['lines', 'pages', 'recycled']) {
+            const panel = document.createElement('div');
+            Object.assign(panel.style, { position: 'fixed', top: '0', left: '0', width: '300px', height: '800px', overflow: 'auto', overflowAnchor: 'none' });
+            const above = document.createElement('div'); above.style.height = '2000px';
+            const line = document.createElement('div'); line.className = 'cm-line'; line.textContent = 'Unchanged visible source'; line.style.height = '40px';
+            const below = document.createElement('div'); below.style.height = '6000px';
+            panel.append(above, line, below); document.body.append(panel);
+            const release = registerEmbeddedPanelScrollGuard(panel);
+            const notify = () => panel.dispatchEvent(new Event('scroll'));
+            try {
+                panel.scrollTop = 1950; notify();
+                panel.dispatchEvent(new WheelEvent('wheel', { deltaY: kind === 'lines' ? 4 : 1,
+                    deltaMode: kind === 'lines' ? WheelEvent.DOM_DELTA_LINE : kind === 'pages' ? WheelEvent.DOM_DELTA_PAGE : WheelEvent.DOM_DELTA_PIXEL }));
+                const movement = kind === 'lines' ? 400 : kind === 'pages' ? 800 : 207;
+                if (kind === 'recycled') {
+                    line.replaceWith(line.cloneNode(true));
+                    above.style.height = '2207px';
+                }
+                panel.scrollTop += movement; notify();
+                results.push({ expected: 1950 + movement, actual: panel.scrollTop });
+            } finally { release(); panel.remove(); }
+        }
+        return results;
+    });
+    for (const result of results) expect(result.actual).toBe(result.expected);
+});

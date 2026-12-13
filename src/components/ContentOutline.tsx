@@ -1,3 +1,4 @@
+import { resolveEmbeddedLabel } from "../lib/embedded-link-syntax";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { EditorView } from '@codemirror/view';
 import { foldedRanges } from '@codemirror/language';
@@ -156,7 +157,7 @@ export function ContentOutline({ rootId, isOpen, onClose }: { rootId: string; is
     const loadNode = (node: OutlineNode) => {
         if (loadingKeys.has(node.key)) return;
         const target = parseEmbeddedLinks(blocksById[node.blockId]?.content ?? cachedBody(node.blockId) ?? '').find(link => link.from === node.from);
-        const label = target && (target.relative ? `${blocksById[node.blockId].label}${target.label}` : target.label);
+        const label = target && (resolveEmbeddedLabel(target, blocksById[node.blockId].label));
         const id = label && idsByLabel[label];
         if (!id) return;
         setFailedKeys(current => { const next = new Set(current); next.delete(node.key); return next; });

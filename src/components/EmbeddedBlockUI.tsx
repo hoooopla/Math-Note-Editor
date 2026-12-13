@@ -277,6 +277,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         return (
             <span
                 className="text-red-400 bg-red-400/10 px-1 rounded mx-1 cursor-text"
+                title={!fullLabel ? "Relative path goes above the workspace root" : "Block not found"}
                 onMouseDown={event => { event.preventDefault(); event.stopPropagation(); }}
                 onClick={handleMissingClick}
             >
@@ -408,7 +409,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     {...readOnlyTitleProps}
                     ref={titleNavigationRef as React.RefObject<HTMLSpanElement>}
                     data-embed-nav-title="true"
-                    className="relative inline border-b-2 border-dotted cursor-pointer mx-1 select-none font-semibold transition-colors opacity-90 hover:opacity-100"
+                    className="relative inline border-b-2 border-dotted cursor-pointer select-none font-semibold transition-colors opacity-90 hover:opacity-100"
                     data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
                     data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
                     style={{ color, borderColor: `color-mix(in srgb, ${color} ${underlineOpacity}%, transparent)`, ...keyboardSelectionStyle }}
@@ -428,6 +429,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
     const originalTitle = targetBlock.title?.trim();
     const borderHint = {
         'data-embed-border-title': borderTitle,
+        'data-embed-border-label': fullLabel,
         'data-embed-border-original': parsedEmbed.alias && originalTitle && originalTitle !== displayTitle
             ? originalTitle : undefined
     };
@@ -730,7 +732,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     {...readOnlyTitleProps}
                     ref={titleNavigationRef as React.RefObject<HTMLSpanElement>}
                     data-embed-nav-title="true"
-                    className="relative inline border-b-2 border-dotted cursor-pointer mx-1 select-none font-semibold transition-colors opacity-90 hover:opacity-100"
+                    className="relative inline border-b-2 border-dotted cursor-pointer select-none font-semibold transition-colors opacity-90 hover:opacity-100"
                     data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
                     data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
                     style={{ color, borderColor: `color-mix(in srgb, ${color} ${underlineOpacity}%, transparent)`, ...keyboardSelectionStyle }}

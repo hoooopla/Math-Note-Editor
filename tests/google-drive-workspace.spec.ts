@@ -13,6 +13,7 @@ async function installGoogleDriveMock(
 ) {
     let patched = 0;
     let remoteVersion = '1';
+    let noteText = withAssets ? `${note}\n<img src="assets/figures/test-image.svg" width="2" />\n<img src="/api/assets/figures/test-image.svg" width="2" />` : note;
     let settingsText: string | null = nestedSettings ?? null;
     let settingsVersion = nestedSettings ? 1 : 0;
     let settingsWrites = 0;
@@ -58,8 +59,7 @@ async function installGoogleDriveMock(
             ] } });
         }
         if (url.pathname === '/drive/v3/files/file-1' && url.searchParams.get('alt') === 'media') {
-            const text = withAssets ? `${note}\n<img src="assets/figures/test-image.svg" width="2" />\n<img src="/api/assets/figures/test-image.svg" width="2" />` : note;
-            return route.fulfill({ contentType: 'text/plain', body: text });
+            return route.fulfill({ contentType: 'text/plain', body: noteText });
         }
         if (url.pathname === '/drive/v3/files/image-1' && url.searchParams.get('alt') === 'media') {
             return route.fulfill({ contentType: 'image/svg+xml', body: imageSvg });
@@ -82,7 +82,9 @@ async function installGoogleDriveMock(
         }
         if (url.pathname === '/upload/drive/v3/files/file-1' && request.method() === 'PATCH') {
             patched += 1;
-            remoteVersion = String(patched + 1);
+            remoteVersion = String(Number(remoteVersion) + 1);
+            const match = request.postData()?.match(/Content-Type: text\/markdown; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--math-note-/);
+            if (match) noteText = match[1];
             return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', version: remoteVersion } });
         }
         if (url.pathname === '/upload/drive/v3/files' && request.method() === 'POST') {
@@ -110,9 +112,48 @@ async function installGoogleDriveMock(
         trashedNote: () => trashedNote,
         uploadedImage: () => uploadedImage,
         setRemoteVersion: (value: string) => { remoteVersion = value; },
+        setRemoteNote: (value: string) => { noteText = value; remoteVersion = String(Number(remoteVersion) + 1); },
+        note: () => noteText,
         setRemoteSettings: (text: string) => { settingsText = text; settingsVersion += 1; }
     };
 }
+
+test('Drive relabel history restores a combined title and rejects a later remote edit', async ({ page }) => {
+    const drive = await installGoogleDriveMock(page);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    await expect(page.getByRole('tab', { name: /Drive Note/ })).toBeVisible();
+    await page.evaluate(async () => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        const moved = await api.commitRelabel(await api.previewRelabel('cloud/note', 'cloud/renamed'));
+        const saved = await api.updateBlock('drive-note', { ...moved.updatedBlocks[0], title: 'Combined title' });
+        const inverse = await api.previewRelabel('cloud/renamed', 'cloud/note');
+        inverse.historyRestore = { expected: [saved.block], desired: moved.previousBlocks! };
+        await api.commitRelabel(inverse);
+    });
+    expect(drive.note()).toContain('title: Drive Note');
+    expect(drive.note()).toContain('label: cloud/note');
+    const changed = drive.note().replace('Original Drive content', 'Remote content must survive');
+    const plan = await page.evaluate(async () => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        const block = (await api.loadBlockContent('drive-note'))!;
+        const plan = await api.previewRelabel('cloud/note', 'cloud/renamed');
+        plan.historyRestore = { expected: [block], desired: [{ ...block, label: 'cloud/renamed' }] };
+        return plan;
+    });
+    const writes = drive.patched();
+    drive.setRemoteNote(changed);
+    const rejected = await page.evaluate(async plan => {
+        const apiUrl = '/src/store/api.ts';
+        const { api } = await import(apiUrl) as typeof import('../src/store/api');
+        try { await api.commitRelabel(plan); return false; } catch { return true; }
+    }, plan);
+    expect(rejected).toBe(true);
+    expect(drive.patched()).toBe(writes);
+    expect(drive.note()).toBe(changed);
+});
 
 test('clears the previous workspace before a newly selected Drive folder loads', async ({ page }) => {
     await installGoogleDriveMock(page, undefined, false, { keepServerWorkspace: true, failRootListing: true });
