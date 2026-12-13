@@ -129,6 +129,39 @@ test('continues the wheel gesture from the actual position after content height 
     expect(movement.afterNextWheel).toBe(960);
 });
 
+test('reflow below the current passage cannot pull an upward gesture backward', async ({ page }) => {
+    await page.goto('/');
+    const result = await page.evaluate(async () => {
+        const url = '/src/lib/embedded-scroll-coordinator.ts';
+        const { registerEmbeddedPanelScrollGuard } = await import(url);
+        const panel = document.createElement('div');
+        Object.assign(panel.style, { position: 'fixed', zIndex: '9999', top: '0', left: '0', width: '300px',
+            height: '400px', overflow: 'auto', overflowAnchor: 'none' });
+        const above = document.createElement('div'); above.style.height = '800px';
+        const upper = document.createElement('div'); upper.className = 'cm-line'; upper.style.height = '40px'; upper.textContent = 'The passage now being read';
+        const between = document.createElement('div'); between.style.height = '160px';
+        const lower = document.createElement('div'); lower.className = 'cm-line'; lower.style.height = '40px'; lower.textContent = 'The previous reading anchor';
+        const below = document.createElement('div'); below.style.height = '2000px';
+        panel.append(above, upper, between, lower, below); document.body.append(panel);
+        const release = registerEmbeddedPanelScrollGuard(panel);
+        const notify = () => panel.dispatchEvent(new Event('scroll'));
+        try {
+            panel.scrollTop = 900; notify();
+            panel.dispatchEvent(new WheelEvent('wheel', { deltaY: -160 }));
+            panel.scrollTop -= 160; notify();
+            const before = upper.getBoundingClientRect().top;
+            // The old anchor remains visible, but is below the current passage.
+            // A math-height refinement there does not move the passage itself.
+            between.style.height = '181.5px';
+            panel.dispatchEvent(new WheelEvent('wheel', { deltaY: -16 }));
+            panel.scrollTop -= 16; notify();
+            return { top: panel.scrollTop, before, after: upper.getBoundingClientRect().top };
+        } finally { release(); panel.remove(); }
+    });
+    expect(result.top).toBe(724);
+    expect(result.after).toBe(result.before + 16);
+});
+
 for (const direction of [-12, 12]) for (const layoutDelta of [-207, 207]) {
 test(`preserves valid ${layoutDelta}px layout compensation during a ${direction}px wheel gesture`, async ({ page }) => {
     await page.goto('/');

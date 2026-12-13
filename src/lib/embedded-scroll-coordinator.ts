@@ -83,8 +83,19 @@ function wheelAnchorDocumentTop(panel: HTMLElement, state: PanelScrollState) {
 
 function rememberWheelAnchorPosition(panel: HTMLElement, state: PanelScrollState) {
     const top = wheelAnchorDocumentTop(panel, state);
-    if (top !== null && state.wheelAnchor) state.wheelAnchor.documentTop = top;
-    else state.wheelAnchor = null;
+    if (top === null || !state.wheelAnchor) { state.wheelAnchor = null; return; }
+    state.wheelAnchor.documentTop = top;
+    const viewport = panel.getBoundingClientRect();
+    const readingY = viewport.top + Math.min(120, viewport.height / 4);
+    const rect = state.wheelAnchor.element.getBoundingClientRect();
+    // A still-visible anchor can drift far below the passage being read when
+    // scrolling upward. Reflow between that passage and the old anchor must
+    // not move the whole viewport. Refresh only after accepting the movement,
+    // so an actual unwanted jump is still judged against the prior anchor.
+    if (rect.top > readingY || rect.bottom <= readingY) {
+        const replacement = captureWheelAnchor(panel);
+        if (replacement) state.wheelAnchor = replacement;
+    }
 }
 
 function captureWheelAnchor(panel: HTMLElement) {
