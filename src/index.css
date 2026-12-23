@@ -692,18 +692,15 @@ body {
 .cm-prose-indent :is(.katex, .cm-embedded-block-wrapper, .cm-math-inline, .cm-math-block) {
   text-indent: 0;
 }
-.cm-list-prefix {
-  display: inline-block;
-  width: var(--marker-width);
-  text-indent: 0;
+.cm-list-prefix, .cm-list-dot {
+  font-family: var(--font-mono);
 }
 .cm-list-dot {
   display: inline-block;
+  width: 1ch;
   position: relative;
-  width: 0;
   pointer-events: none;
 }
-/* The following marker space reserves the full column, including the dot. */
 .cm-list-dot::before {
   content: "";
   position: absolute;

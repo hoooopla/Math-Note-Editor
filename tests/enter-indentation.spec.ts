@@ -139,8 +139,9 @@ test('nested prose and lists use aligned stops including wrapped continuations',
     await page.setViewportSize({width: 720, height: 850});
     const editor = await openEditor(page);
     await replaceEditorText(page, editor, ['Plain','  Top','    Inner','* First','  - Second','    + Third',
-        '  1. Numbered','  * ' + 'Wrapping '.repeat(15)].join('\n'));
+        '  1. Numbered','  * ' + 'Wrapping '.repeat(15), '  12. ' + 'Wrapping '.repeat(15)].join('\n'));
     await editor.evaluate(el => el.blur());
+    await page.evaluate(() => document.fonts.ready);
     await expect(editor.locator('.cm-list-dot')).toHaveCount(4);
     const positions = await editor.evaluate(el => Array.from(el.querySelectorAll(':scope > .cm-line')).map(line => {
         const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
@@ -161,8 +162,10 @@ test('nested prose and lists use aligned stops including wrapped continuations',
     expect(Math.abs(x[3]-x[1])).toBeLessThan(1);
     expect(Math.abs(x[4]-x[2])).toBeLessThan(1);
     expect(Math.abs(x[6]-x[4])).toBeLessThan(1);
-    expect(positions[7].length).toBeGreaterThan(1);
-    expect(Math.abs(positions[7][0]-positions[7][1])).toBeLessThan(1);
+    for (const wrapped of positions.slice(7)) {
+        expect(wrapped.length).toBeGreaterThan(1);
+        expect(Math.abs(wrapped[0]-wrapped[1])).toBeLessThan(1);
+    }
 });
 
 test('Tab at a display line start uses four spaces and preserves the cursor on outdent', async ({page}) => {
@@ -189,3 +192,56 @@ test('editing the folded title keeps its section folded and indented headings re
     await expect(editor.locator('.cm-heading-fold-placeholder')).toHaveCount(0);
     expect((await read(editor)).text).toBe('  # Heading\nBody\n# Next');
 });
+
+async function listStart(line: Locator) {
+    return line.evaluate(element => {
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+            const i = walker.currentNode.textContent!.indexOf('Alphabet');
+            if (i < 0) continue;
+            const range = document.createRange();
+            range.setStart(walker.currentNode, i);
+            range.setEnd(walker.currentNode, i + 1);
+            const rect = range.getBoundingClientRect();
+            return { x: rect.left, y: rect.top + rect.height / 2 };
+        }
+        throw new Error('Missing list content');
+    });
+}
+
+for (const prefix of ['* ', '  - ', '    + ', '1. ', '  12) ']) {
+    test(`drawn list caret tracks arrow keys and clicks for ${JSON.stringify(prefix)}`, async ({page}) => {
+        const editor = await openEditor(page);
+        const text = prefix + 'Alphabet $M$\n' + prefix;
+        await replaceEditorText(page, editor, text);
+        await select(editor, prefix.length + 1);
+        await page.evaluate(() => document.fonts.ready);
+        const line = editor.locator(':scope > .cm-line').first();
+        const start = await listStart(line);
+        const caret = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-cursor-primary').first();
+        const check = async (cursor: number, x: number) => {
+            expect(await read(editor)).toEqual({ text, cursor });
+            await expect.poll(async () => Math.abs((await caret.boundingBox())!.x - x)).toBeLessThan(1.5);
+        };
+        await page.keyboard.press('ArrowLeft');
+        await check(prefix.length, start.x);
+        await page.keyboard.press('ArrowLeft');
+        expect((await read(editor)).cursor).toBe(prefix.length - 1);
+        await expect.poll(async () => (await caret.boundingBox())!.x).toBeLessThan(start.x - 2);
+        const beforeSpace = (await caret.boundingBox())!.x;
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('ArrowRight');
+        await check(prefix.length - 1, beforeSpace);
+        // WebKit rounds inline widget widths and text ranges to different pixels.
+        expect(Math.abs((await listStart(line)).x - start.x)).toBeLessThanOrEqual(1);
+        await page.keyboard.press('ArrowRight');
+        await check(prefix.length, start.x);
+        await select(editor, text.length - 1);
+        await page.keyboard.press('ArrowRight');
+        await check(text.length, start.x);
+        await page.mouse.click(start.x + 1, start.y);
+        await check(prefix.length, start.x);
+        await page.keyboard.insertText('X');
+        expect((await read(editor)).text).toBe(prefix + 'XAlphabet $M$\n' + prefix);
+    });
+}

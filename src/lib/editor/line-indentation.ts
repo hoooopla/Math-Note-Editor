@@ -60,12 +60,19 @@ function indentation(view: EditorView) {
                 const markerWidth = marker ? Math.max(1.5, marker.length * 0.625 + 0.25) : 0;
                 const width = expanded * 0.75 + markerWidth;
                 result.push(Decoration.line({class: "cm-prose-indent", attributes: {
-                    style: `--prose-indent:${width}em;--marker-width:${markerWidth}em`
+                    style: `--prose-indent:${width}em`
                 }}).range(line.from));
                 if (expanded) result.push(Decoration.mark({class: "cm-indent-spaces"})
                     .range(line.from, line.from + expanded));
-                if (marker) result.push(Decoration.mark({class: "cm-list-prefix"})
-                    .range(line.from + spaces, line.from + prefix[0].length));
+                if (marker) {
+                    // The actual space fills the remainder of the marker column.
+                    // A fixed-width box puts the caret at the text edge inside it.
+                    const end = line.from + spaces + marker.length;
+                    result.push(Decoration.mark({class: "cm-list-prefix"}).range(line.from + spaces, end));
+                    result.push(Decoration.mark({class: "cm-list-prefix", attributes: {
+                        style: `letter-spacing:calc(${markerWidth}em - ${marker.length + 1}ch)`
+                    }}).range(end, end + 1));
+                }
             }
             last = line.from;
             if (line.to >= region.to) break;
