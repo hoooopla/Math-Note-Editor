@@ -1,16 +1,17 @@
-name: Deploy static content to Pages
+name: Verify, package and deploy
 
 on:
+  workflow_dispatch:
+  pull_request:
   push:
-    branches: ['main'] # or 'master'
+    branches: [main]
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# A superseded main build must never publish over a newer one.
 concurrency:
-  group: "pages"
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -31,38 +32,111 @@ jobs:
       - run: npm run test:prefetch
       - run: npm run test:syntax
       - run: npm run test:e2e
-      - run: npm run build:desktop
+      - run: npm run build
+      - run: npx playwright test --config=playwright.real-workspace.config.ts
       - run: npx playwright test --config=playwright.release.config.ts
-      - run: npm run test:desktop-server
-      - run: xvfb-run --auto-servernum npm run test:desktop-security
-      - run: npm run test:real-workspace
-      - name: Build Pages
-        run: npm run build
-        env:
-          VITE_BASE_PATH: /Math-Note-Editor/
-          VITE_ENABLE_GOOGLE_DRIVE: 'true'
-          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
-          VITE_GOOGLE_API_KEY: ${{ vars.VITE_GOOGLE_API_KEY }}
-          VITE_GOOGLE_APP_ID: ${{ vars.VITE_GOOGLE_APP_ID }}
-      - uses: actions/configure-pages@v4
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: './dist'
       - name: Upload browser failure traces
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-traces-pages
+          name: playwright-traces-shared
           path: .playwright-results
           include-hidden-files: true
           if-no-files-found: warn
-  deploy:
+
+  pages:
     needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    env:
+      VITE_BASE_PATH: /Math-Note-Editor/
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Build Pages
+        run: npm run build
+        env:
+          VITE_ENABLE_GOOGLE_DRIVE: 'true'
+          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_GOOGLE_API_KEY: ${{ vars.VITE_GOOGLE_API_KEY }}
+          VITE_GOOGLE_APP_ID: ${{ vars.VITE_GOOGLE_APP_ID }}
+      - run: node scripts/smoke-pages.mjs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+  deploy:
+    needs: pages
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/configure-pages@v4
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  package:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install Chromium and Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: npx playwright install --with-deps chromium
+      - run: npm run build:desktop
+      - name: Verify native filesystem and browser behavior
+        if: runner.os != 'Linux'
+        run: |
+          npx playwright install chromium
+          npm run test:atomic-saves
+          npm run test:security
+          npx playwright test --config=playwright.real-workspace.config.ts
+          npx playwright test --config=playwright.release.config.ts --project=chromium
+        shell: bash
+      - run: npm run test:desktop-server
+      - name: Desktop authentication smoke (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum npm run test:desktop-security
+      - name: Desktop authentication smoke (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: npm run test:desktop-security
+      - run: npx electron-builder --publish never
+      - name: Packaged app launch and workspace smoke (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum npm run test:packaged-desktop
+      - name: Packaged app launch and workspace smoke (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: npm run test:packaged-desktop
+      - name: Upload browser failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces-${{ runner.os }}
+          path: .playwright-results
+          include-hidden-files: true
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: math-note-editor-${{ runner.os }}
+          path: release/*
+          if-no-files-found: error

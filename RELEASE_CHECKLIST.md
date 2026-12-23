@@ -6,6 +6,24 @@ desktop smoke tests also allocate a separate user profile.
 
 ## Automated checks
 
+On pushes to main, shared Linux verification gates both Pages and desktop packaging.
+Pages deploys the tested static artifact independently of desktop runner availability.
+Pull requests and manual runs verify and package without deploying. The full browser
+suite runs on Linux. Windows and macOS retain disk, security, production Chromium,
+and native desktop checks.
+
+To check the Pages build locally from the project root, run
+
+```sh
+VITE_BASE_PATH=/Math-Note-Editor/ VITE_ENABLE_GOOGLE_DRIVE=true npm run build
+node scripts/smoke-pages.mjs
+```
+
+This replaces `dist` with the Pages build. Run `npm run build:desktop` before
+packaging locally.
+
+### Full local checks
+
 ```sh
 npm ci
 npx playwright install chromium webkit
