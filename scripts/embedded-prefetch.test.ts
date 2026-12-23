@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    configureEmbeddedPrefetch,
+    configureEmbeddedPrefetch, prepareExpandedTab,
     EMBEDDED_PREFETCH_MAX_CONCURRENCY,
     getEmbeddedPrefetchStateForTests,
     resetEmbeddedPrefetchWorkspace,
@@ -13,10 +13,10 @@ const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 
 function fixture() {
     const state = {
-        blocksById: {} as Record<string, { content?: string }>,
+        blocksById: {} as Record<string, { content?: string; label?: string }>,
         blockIdByLabel: {} as Record<string, string>,
         blockLoadErrors: {} as Record<string, string>,
-        openTabs: ['root'],
+        activeTab: 'root', openTabs: ['root'],
         loadBlockContent: async (_id: string) => {}
     };
     resetEmbeddedPrefetchWorkspace();
@@ -86,4 +86,35 @@ test('small recursive graphs load once and respect the depth limit', async () =>
     scheduleEmbeddedDescendantPrefetch('[[one∨]] [[one∨]]', 'root', ['root']);
     for (let turn = 0; turn < 8; turn++) await tick();
     assert.deepEqual(loads, ['one', 'two', 'three']);
+});
+
+test('active tab continues past eager limits, resolves relative links and stops at cycles and closed links', async () => {
+    const state = fixture();
+    const bodies: Record<string, string> = { root: '[[/a∨]] [[/b]] [[root/a∨]] [[missing∨]]' };
+    for (let i = 0; i < 52; i++) bodies['root/a' + (i || '')] = i === 51 ? '[[root∨]]' : '[[root/a' + (i + 1) + '∨]]';
+    for (const label of [...Object.keys(bodies), 'root/b']) {
+        state.blockIdByLabel[label] = label;
+        state.blocksById[label] = { label };
+    }
+    const loaded: string[] = [];
+    state.loadBlockContent = async id => {
+        loaded.push(id);
+        state.blocksById[id].content = bodies[id];
+    };
+    await prepareExpandedTab('root', new AbortController().signal, tick);
+    assert.deepEqual(loaded, Object.keys(bodies));
+});
+
+test('switching tabs during a slow read stops descendant work', async () => {
+    const state = fixture();
+    state.blocksById.root = { label: 'root', content: '[[slow∨]]' };
+    state.blockIdByLabel = { slow: 'slow', obsolete: 'obsolete' };
+    const loaded: string[] = [];
+    state.loadBlockContent = async id => {
+        loaded.push(id);
+        state.activeTab = 'other';
+        state.blocksById[id] = { label: id, content: '[[obsolete∨]]' };
+    };
+    await prepareExpandedTab('root', new AbortController().signal, tick);
+    assert.deepEqual(loaded, ['slow']);
 });

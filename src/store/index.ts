@@ -157,6 +157,7 @@ export interface AppState {
   resetViewerDrafts: () => void;
   imageUploadParams: ImageUploadParams | null;
   setImageUploadParams: (params: ImageUploadParams | null) => void;
+  syncInterrupted: boolean;
   persistenceError: string | null;
   recoveredDrafts: RecoveryDraft[];
   reviewRecoveryDrafts: () => Promise<void>;
@@ -286,6 +287,11 @@ function beginWorkspaceSwitch() {
 }
 
 let eventSource: EventSource | null = null;
+let syncWarningTimer: ReturnType<typeof setTimeout> | undefined;
+function cancelSyncWarning() {
+  clearTimeout(syncWarningTimer);
+  syncWarningTimer = undefined;
+}
 let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let sessionSavePromise: Promise<void> = Promise.resolve();
 
@@ -616,6 +622,7 @@ function resetEmbeddedWorkspaceCaches() {
 }
 
 function stopServerSync() {
+  cancelSyncWarning();
   eventSource?.close();
   eventSource = null;
 }
@@ -658,6 +665,7 @@ function emptyWorkspaceState(
     blockLoadErrors: {},
     recoveredDrafts: [],
     settings: createDefaultEditorSettings(),
+    syncInterrupted: false,
     persistenceError: null,
     ...workspace
   };
@@ -732,6 +740,7 @@ export const useStore = create<AppState>((set, get) => ({
   }); },
   imageUploadParams: null,
   setImageUploadParams: (params) => set({ imageUploadParams: params }),
+  syncInterrupted: false,
   persistenceError: null,
   recoveredDrafts: [],
   reviewRecoveryDrafts: async () => {
@@ -1759,8 +1768,10 @@ export const useStore = create<AppState>((set, get) => ({
   initSync: () => {
     if (backendApi.mode !== "server") return;
     if (eventSource) return;
-    eventSource = new EventSource('/api/events');
-    eventSource.onmessage = (e) => {
+    const source = new EventSource('/api/events');
+    eventSource = source;
+    source.onmessage = (e) => {
+      if (source !== eventSource) return;
       if (e.data === ':keepalive') return;
       try {
         const msg = JSON.parse(e.data);
@@ -1844,14 +1855,21 @@ export const useStore = create<AppState>((set, get) => ({
         }
       } catch (err) {}
     };
-    eventSource.onopen = () => {
+    source.onopen = () => {
+      if (source !== eventSource) return;
+      cancelSyncWarning();
+      if (get().syncInterrupted) set({ syncInterrupted: false });
       void refreshServerBlocks();
-      set(state => state.persistenceError === 'Workspace connection lost. Your latest changes may not be saved.'
-        ? { persistenceError: null }
-        : state);
     };
-    eventSource.onerror = () => {
-      set({ persistenceError: 'Workspace connection lost. Your latest changes may not be saved.' });
+    source.onerror = () => {
+      if (source !== eventSource || syncWarningTimer !== undefined || get().syncInterrupted) return;
+      console.warn('Workspace update stream interrupted', { readyState: source.readyState });
+      // Allow the browser's normal EventSource retry. Writes have their own
+      // error path and must remain visible even after this stream reconnects.
+      syncWarningTimer = setTimeout(() => {
+        syncWarningTimer = undefined;
+        if (source === eventSource) set({ syncInterrupted: true });
+      }, 4500);
     };
   }
 }));
@@ -1895,7 +1913,8 @@ async function refreshServerBlocks() {
       return { ...normalizeBlocks(merged), blocksRevision: state.blocksRevision + 1 };
     });
   } catch (error) {
-    useStore.setState({ persistenceError: `Could not refresh workspace: ${errorMessage(error)}` });
+    if (generation !== workspaceGeneration || backendApi.mode !== 'server') return;
+    useStore.setState(state => state.persistenceError ? state : { persistenceError: `Could not refresh workspace: ${errorMessage(error)}` });
   }
 }
 

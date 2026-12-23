@@ -1,7 +1,7 @@
+import { type EmbedPath, type EmbedPosition, activationKey, sourcePath, registerEmbedHost } from "../lib/editor/embed-position";
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from "react";
-import { useShallow } from "zustand/react/shallow";
 import { createPortal } from "react-dom";
-import { useStore } from "../store";
+import { useStore, type AppState } from "../store";
 import { CodeMirrorEditor } from "./CodeMirrorEditor";
 import type { EditorView } from "@codemirror/view";
 import { EditorSelection } from "@codemirror/state";
@@ -23,30 +23,53 @@ import {
     subscribeEmbeddedEditorPhase,
     type EmbeddedEditorPhase
 } from "../lib/embedded-editor-lifecycle";
-function embeddedPathKey(path: string[]) {
-    return JSON.stringify(path);
+function embeddedPathKey(path: EmbedPath) {
+    return JSON.stringify(sourcePath(path));
 }
 
-function occurrenceKeyContains(ancestorKey: string, descendantKey: string) {
-    try {
-        const ancestor = JSON.parse(ancestorKey) as unknown;
-        const descendant = JSON.parse(descendantKey) as unknown;
-        return Array.isArray(ancestor) && Array.isArray(descendant) && ancestor.length <= descendant.length &&
-            ancestor.every((segment, index) => segment === descendant[index]);
-    } catch {
-        return false;
+// The active path is shared by all occurrences. Retain only the last key.
+let activeKey: string | undefined;
+let activeSegments: unknown[] = [];
+function occurrenceKeyContains(ancestor: EmbedPath, key: string) {
+    if (activeKey !== key) {
+        activeKey = key;
+        try {
+            const path: unknown = JSON.parse(key);
+            activeSegments = Array.isArray(path) ? path : [];
+        } catch {
+            activeSegments = [];
+        }
     }
+    return ancestor.length <= activeSegments.length &&
+        ancestor.every(({ blockId, position }, index) => `${blockId}@${position.pos}` === activeSegments[index]);
+}
+
+// These selectors return fixed records. Compare their fields directly so a
+// keystroke doesn't allocate comparison maps for every mounted occurrence.
+function useEmbeddedFields<T extends object>(select: (state: AppState) => T): T {
+    const previous = useRef<T | null>(null);
+    return useStore(state => {
+        const next = select(state);
+        const last = previous.current;
+        if (last) {
+            for (const key in next) {
+                if (!Object.is(last[key], next[key])) return previous.current = next;
+            }
+            return last;
+        }
+        return previous.current = next;
+    });
 }
 
 export interface EmbeddedBlockUIProps {
     text: string;
     parentLabel: string;
     visitedLabels?: string[];
-    occurrencePath?: string[];
+    occurrencePath: EmbedPath;
     toggleOpen: (e?: React.MouseEvent) => void;
     view?: EditorView;
     parentReadOnly: boolean;
-    stateRef?: { pos: number, length: number };
+    stateRef: EmbedPosition;
     
     isAtEndOfLine?: boolean;
     isAtStartOfLine?: boolean;
@@ -57,9 +80,8 @@ export interface EmbeddedBlockUIProps {
     onRendererReady?: () => void;
 }
 
-export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurrencePath = [], toggleOpen, view, parentReadOnly, stateRef, isAtEndOfLine = false, isAtStartOfLine = false, isKeyboardSelected = false, keyboardSelectionEdge, isDeleteSelected = false, renderPart = "full", onRendererReady }: EmbeddedBlockUIProps) {
-    const pos = stateRef?.pos;
-    const length = stateRef?.length;
+export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurrencePath, toggleOpen, view, parentReadOnly, stateRef, isAtEndOfLine = false, isAtStartOfLine = false, isKeyboardSelected = false, keyboardSelectionEdge, isDeleteSelected = false, renderPart = "full", onRendererReady }: EmbeddedBlockUIProps) {
+    const length = stateRef.length;
     const parsedEmbed = describeEmbeddedPresentation(text, parentLabel);
     const displayStyle: "standout" | "inline" = parsedEmbed.style;
     const ifToggled: "open" | "closed" = parsedEmbed.open ? "open" : "closed";
@@ -94,53 +116,55 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         />
     ) : null;
     
-    const loadBlockContent = useStore(state => state.loadBlockContent);
-    const settings = useStore(state => state.settings);
-    // This component can change from a missing/closed embed to an open one
-    // without remounting. Keep hooks above every conditional return.
-    const macros = useMemo(() => effectiveMathMacros(settings), [settings.macros, settings.emptySetStyle]);
-
     let displayTitle: string | null = parsedEmbed.alias;
     const fullLabel = parsedEmbed.targetLabel;
-
-    const targetBlockId = useStore(state => state.blockIdByLabel[fullLabel]);
-    const targetBlock = useStore(state => targetBlockId ? state.blocksById[targetBlockId] : undefined);
-    const blockLoadError = useStore(state => targetBlockId ? state.blockLoadErrors[targetBlockId] : undefined);
+    const { loadBlockContent, settings, targetBlock, blockLoadError, backendMode,
+        rootBlockId, rootViewOnly, targetHasDuplicateLabel } = useEmbeddedFields(state => {
+        const id = state.blockIdByLabel[fullLabel];
+        const targetBlock = id ? state.blocksById[id] : undefined;
+        const rootBlockId = state.blockIdByLabel[visitedLabels[0]];
+        return {
+            loadBlockContent: state.loadBlockContent,
+            settings: state.settings,
+            targetBlock,
+            blockLoadError: id ? state.blockLoadErrors[id] : undefined,
+            backendMode: state.backendMode,
+            rootBlockId,
+            rootViewOnly: rootBlockId && state.blocksById[rootBlockId]
+                ? (state.viewOnlyBlocks[rootBlockId] ?? (state.backendMode === "viewer")) : false,
+            targetHasDuplicateLabel: !!targetBlock && state.workspaceIssues.some(issue =>
+                issue.blocks.some(candidate => candidate.id === targetBlock.id))
+        };
+    });
+    const macros = useMemo(() => effectiveMathMacros(settings), [settings.macros, settings.emptySetStyle]);
     const isLabelExisted = !!targetBlock;
-    
-    const backendMode = useStore(state => state.backendMode);
-    const rootBlockId = useStore(state => state.blockIdByLabel[visitedLabels[0]]);
-    const rootViewOnly = useStore(state => rootBlockId && state.blocksById[rootBlockId]
-        ? (state.viewOnlyBlocks[rootBlockId] ?? (state.backendMode === "viewer")) : false);
-    const targetHasDuplicateLabel = useStore(state => targetBlock
-        ? state.workspaceIssues.some(issue => issue.blocks.some(candidate => candidate.id === targetBlock.id))
-        : false);
     // The root lock belongs to this tab. A target locked in another root tab
     // must not leak into this occurrence, while duplicate-label safety remains
     // global because editing that target would be ambiguous.
     const isReadOnly = rootViewOnly || targetHasDuplicateLabel || parentReadOnly;
 
     const instancePath = useMemo(() => [...visitedLabels, fullLabel], [fullLabel, visitedLabels.join("\u0000")]);
-    const occurrenceSegment = `${targetBlock?.id || fullLabel}@${pos ?? "unknown"}`;
+    const occurrenceBlock = targetBlock?.id || fullLabel;
     const instanceOccurrencePath = useMemo(
-        () => [...occurrencePath, occurrenceSegment],
-        [occurrencePath.join("\u0000"), occurrenceSegment]
+        () => [...occurrencePath, { blockId: occurrenceBlock, position: stateRef }],
+        [occurrencePath, occurrenceBlock, stateRef]
     );
-    const instanceKey = embeddedPathKey(instanceOccurrencePath);
-    const { activeInsideMe, activeIsMe, globalFocusDirection, activeFocusX } = useStore(useShallow(state => {
+    const instanceKey = useMemo(() => activationKey(instanceOccurrencePath), [instanceOccurrencePath]);
+    const { activeInsideMe, activeIsMe, globalFocusDirection, activeFocusX } = useEmbeddedFields(state => {
         const pathMatches = state.activePath && state.activePath.length === instancePath.length && state.activePath.every((label, index) => label === instancePath[index]);
+        const activeInsideMe = state.activeOccurrenceKey
+            ? occurrenceKeyContains(instanceOccurrencePath, state.activeOccurrenceKey)
+            : !!state.activePath && state.activePath.length >= instancePath.length && instancePath.every((label, index) => state.activePath![index] === label);
         const activeIsMe = state.activeOccurrenceKey
-            ? state.activeOccurrenceKey === instanceKey
-            : pathMatches && (state.activeFocusPos === null || state.activeFocusPos === pos);
+            ? activeInsideMe && instanceOccurrencePath.length === activeSegments.length
+            : pathMatches && (state.activeFocusPos === null || state.activeFocusPos === stateRef.pos);
         return {
-            activeInsideMe: state.activeOccurrenceKey
-                ? occurrenceKeyContains(instanceKey, state.activeOccurrenceKey)
-                : !!state.activePath && state.activePath.length >= instancePath.length && instancePath.every((label, index) => state.activePath![index] === label),
+            activeInsideMe,
             activeIsMe,
             globalFocusDirection: activeIsMe ? state.focusDirection : null,
             activeFocusX: activeIsMe ? state.activeFocusX : null
         };
-    }));
+    });
     const isFocused = activeIsMe ?? false;
     const editorHostRef = useRef<HTMLDivElement>(null);
     const titleNavigationRef = useRef<HTMLElement>(null);
@@ -201,6 +225,12 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
 
     useLayoutEffect(() => {
         const host = editorHostRef.current;
+        if (!host) return;
+        return registerEmbedHost(host, instanceOccurrencePath);
+    }, [instanceOccurrencePath, ifToggled, targetBlock?.content !== undefined]);
+
+    useLayoutEffect(() => {
+        const host = editorHostRef.current;
         if (!host || ifToggled !== "open" || targetBlock?.content === undefined) return;
         const unsubscribe = subscribeEmbeddedEditorPhase(instanceKey, setEditorPhase);
         const unregister = registerEmbeddedOccurrence(instanceKey, host);
@@ -222,7 +252,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         // Passive effects can run after a keyboard handoff has already changed
         // the active occurrence. A stale render must not demote that ancestry.
         const currentOccurrence = useStore.getState().activeOccurrenceKey;
-        if (currentOccurrence && occurrenceKeyContains(instanceKey, currentOccurrence)) return;
+        if (currentOccurrence && occurrenceKeyContains(instanceOccurrencePath, currentOccurrence)) return;
         const panel = editorHostRef.current?.closest<HTMLElement>('[role="tabpanel"]');
         // Each mounted tab retains its own hot occurrence. Hiding a tab must
         // not discard the nested cursor and undo state that will be restored
@@ -261,7 +291,8 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         const handleMissingClick = (event: React.MouseEvent) => {
             event.preventDefault();
             event.stopPropagation();
-            if (!view || pos === undefined || length === undefined || isReadOnly) return;
+            if (!view || isReadOnly) return;
+            const pos = stateRef.pos;
             // Probe inside the target, not at the end of the Markdown token:
             // the trailing open marker (∨) is outside the editable label.
             const target = findActiveEmbeddedTarget(view.state.doc.toString(), pos + 2 + (text.startsWith("@") ? 1 : 0));
@@ -437,14 +468,15 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         const store = useStore.getState();
         const parentBlockId = store.blockIdByLabel[parentLabel];
         const parentOccurrenceKey = occurrencePath.length > 0 ? embeddedPathKey(occurrencePath) : null;
-        if (parentOccurrenceKey) promoteEmbeddedOccurrence(parentOccurrenceKey);
+        if (parentOccurrenceKey) promoteEmbeddedOccurrence(activationKey(occurrencePath));
         if (parentBlockId) {
             store.setActiveBlock(parentBlockId, null, visitedLabels, null, x ?? null, parentOccurrenceKey);
         }
     };
 
     const handleUp = (x?: number) => {
-        if (view && pos !== undefined) {
+        if (view) {
+            const pos = stateRef.pos;
             const titleElement = titleNavigationRef.current || view.dom.querySelector<HTMLElement>(
                 `.cm-embedded-block-wrapper[data-embed-from="${pos}"][data-embed-part="title"] [data-embed-nav-title]`
             );
@@ -462,7 +494,8 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
     };
     
     const handleDown = (x?: number) => {
-        if (view && pos !== undefined && length !== undefined) {
+        if (view) {
+            const pos = stateRef.pos;
             let nextPos = pos + length;
             const doc = view.state.doc;
             let enteredInlineContinuation = false;
@@ -517,7 +550,6 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         <div
             ref={editorHostRef}
             data-testid={`embedded-editor-host-${targetBlock.id}`}
-            data-occurrence-key={instanceKey}
             data-editor-activated={editorActivated ? "true" : "false"}
             data-editor-mounted="true"
             data-editor-phase={editorPhase}
@@ -545,7 +577,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     macros={macros}
                     focusDirection={globalFocusDirection}
                     focusX={activeIsMe ? activeFocusX : null}
-                    stateCacheKey={`embedded:${targetBlock.id}:${instanceKey}`}
+                    stateCacheKey={`embedded:${targetBlock.id}:${embeddedPathKey(instanceOccurrencePath)}`}
                     stateCacheGroup={rootBlockId}
                     parentLabel={fullLabel}
                     visitedLabels={instancePath}
@@ -563,7 +595,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                         if (isReadOnly) return;
                         promoteEmbeddedOccurrence(instanceKey);
                         if (!activeIsMe) {
-                            useStore.getState().setActiveBlock(targetBlock.id, null, instancePath, pos, null, instanceKey);
+                            useStore.getState().setActiveBlock(targetBlock.id, null, instancePath, stateRef.pos, null, embeddedPathKey(instanceOccurrencePath));
                         }
                     }}
                 /></div>

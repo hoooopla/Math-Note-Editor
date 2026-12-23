@@ -264,6 +264,8 @@ test('@stress bounds eager loads in a branching embedded note', async ({ page })
     await page.waitForTimeout(1500);
     expect(loadedChildren.size).toBeGreaterThan(3);
     expect(loadedChildren.size).toBeLessThanOrEqual(15);
+    await expect.poll(() => loadedChildren.size, { timeout: 15_000 }).toBe(childIds.size);
+    expect(await panel.locator(".cm-content").count()).toBeLessThan(childIds.size);
 });
 
 test('@stress closing an outline cancels stale source traversal after reopening', async ({ page }) => {

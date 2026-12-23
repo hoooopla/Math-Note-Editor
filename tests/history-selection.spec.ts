@@ -225,3 +225,85 @@ test('a removed occurrence reports its missing location rather than focusing ano
     await expect(page.getByRole('alert')).toContainText('previous editing location is no longer visible');
     expect((await read(occurrences.first())).focused).toBe(false);
 });
+
+test('an edit above repeated embeds preserves the live descendants and addresses undo to the shifted copy', async ({ page, request }) => {
+    const leaf = await note(request, 'shift:leaf', 'abcdef');
+    const branch = await note(request, 'shift:branch', 'Branch\n[[shift:leaf∨]]');
+    const token = '[[shift:branch∨]]';
+    const root = await note(request, 'shift:root', `Intro\n${token}\n${token}\nEnd`);
+    const parent = await open(page, root.label);
+    const leaves = page.getByTestId('embedded-editor-host-' + leaf.id);
+    await expect(leaves).toHaveCount(2);
+    const second = leaves.nth(1).locator('.cm-editor');
+    await expect(second).toBeVisible();
+    const original = await second.elementHandle();
+    await select(parent, 2);
+    await page.keyboard.type('abc');
+    const newStart = root.content.lastIndexOf(token) + 3;
+    await expect.poll(() => leaves.nth(1).evaluate(async el => {
+        const url = '/src/lib/editor/embed-position.ts';
+        const { hostSourceKey } = await import(url);
+        return hostSourceKey(el);
+    })).toBe(JSON.stringify([`${branch.id}@${newStart}`, `${leaf.id}@7`]));
+    expect(await second.evaluate((el, previous) => el === previous, original)).toBe(true);
+    await select(second, 3);
+    await page.keyboard.insertText('X');
+    await check(second, 'abcXdef', 4);
+    await select(parent, 1);
+    await page.keyboard.press('ControlOrMeta+z');
+    await check(second, 'abcdef', 3);
+    await page.keyboard.press('ControlOrMeta+Shift+z');
+    await check(second, 'abcXdef', 4);
+    await expect.poll(() => read(leaves.first().locator('.cm-editor'))).toMatchObject({ focused: false });
+    await parent.locator(`[data-embed-from="${newStart}"][data-embed-part="title"] [data-embed-nav-title]`).first().click();
+    await expect(leaves).toHaveCount(1);
+    await expect.poll(() => read(parent)).toMatchObject({
+        text: `Inabctro\n${token}\n[[shift:branch]]\nEnd`
+    });
+});
+
+test('pasting an identical link at the original start preserves the original instance', async ({ page, request }) => {
+    const child = await note(request, 'shift:copy', 'Original text');
+    const token = '[[@shift:copy∨]]';
+    const root = await note(request, 'shift:copy-root', 'Intro\n' + token + '\nEnd');
+    const parent = await open(page, root.label);
+    const hosts = page.getByTestId('embedded-editor-host-' + child.id);
+    await expect(hosts).toHaveCount(1);
+    const original = await hosts.first().elementHandle();
+    await select(parent, 6);
+    await page.keyboard.insertText(token + '\n');
+    await expect(hosts).toHaveCount(2);
+    expect(await hosts.nth(1).evaluate((el, previous) => el === previous, original)).toBe(true);
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(hosts).toHaveCount(1);
+    expect(await hosts.first().evaluate((el, previous) => el === previous, original)).toBe(true);
+    await expect(hosts.first()).toHaveAttribute('data-occurrence-key', JSON.stringify([`${child.id}@6`]));
+});
+
+test('a shifted embed returns to the following line by keyboard and keeps its height across scrolling', async ({ page, request }) => {
+    const child = await note(request, 'shift:body', 'One line with $x^2$.\nFinal line');
+    const token = '[[@shift:body∨]]';
+    const root = await note(request, 'shift:scroll', 'Intro\n' + token + '\nFollowing line\n' + 'Spacer\n'.repeat(500));
+    const parent = await open(page, root.label);
+    const panel = page.locator('#block-tab-panel-' + root.id);
+    const host = panel.getByTestId('embedded-editor-host-' + child.id);
+    await expect(host.getByText('Final line', { exact: true })).toBeVisible();
+    const body = panel.locator('[data-embed-part="body"]').first();
+    const height = await body.evaluate(el => el.getBoundingClientRect().height);
+    await select(parent, 2);
+    await page.keyboard.insertText(' shifted ');
+    await expect(body).toHaveAttribute('data-embed-from', '15');
+    await host.getByText('Final line', { exact: true }).click();
+    await page.keyboard.press('ControlOrMeta+End');
+    await page.keyboard.press('ArrowDown');
+    await expect.poll(async () => {
+        const state = await read(parent);
+        return state?.focused && state.text.slice(0, state.head).split('\n').length;
+    }).toBe(3);
+    await panel.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await expect(host).toHaveCount(0);
+    await panel.evaluate(el => { el.scrollTop = 0; });
+    await expect(host.getByText('Final line', { exact: true })).toBeInViewport();
+    await expect(host).toHaveAttribute('data-occurrence-key', JSON.stringify([child.id + '@15']));
+    await expect.poll(() => body.evaluate(el => el.getBoundingClientRect().height)).toBeCloseTo(height, 0);
+});

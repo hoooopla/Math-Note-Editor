@@ -118,7 +118,7 @@ Edit here.`);
     await page.keyboard.press('Escape');
     await expect(page.locator('.math-explanation-popover')).toBeVisible();
     await expect(editor).toBeFocused();
-    // Ordinary prose Tab leaves CodeMirror; indentation is specific to math.
+    // Escape then Tab must still leave the editor immediately after typing.
     await page.keyboard.press('Tab');
     await expect(editor).not.toBeFocused();
     await editor.focus();

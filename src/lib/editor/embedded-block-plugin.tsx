@@ -1,3 +1,4 @@
+import { EmbedPosition, type EmbedPath, activationKey, sourcePath } from "./embed-position";
 import { Decoration, DecorationSet, EditorView, WidgetType, showTooltip, Tooltip, KeyBinding } from "@codemirror/view";
 import { EditorSelection, RangeSetBuilder, StateEffect, StateField, Facet } from "@codemirror/state";
 import { completionStatus, startCompletion } from "@codemirror/autocomplete";
@@ -13,6 +14,8 @@ import { EmbeddedObjectSelection, setEmbeddedObjectSelection } from "./embedded-
 import { embeddedContentFingerprint, promoteEmbeddedOccurrence } from "../embedded-editor-lifecycle";
 import { getEmbeddedPanelScrollVersion, getEmbeddedPanelUserIntentVersion, isEmbeddedPanelScrolling, setEmbeddedPanelScrollTop } from "../embedded-scroll-coordinator";
 import { EmbeddedLayoutDependency, isEmbeddedLayoutHydration } from "../embedded-layout-compatibility";
+import { scheduleEmbeddedMount, cancelEmbeddedMount } from "./embedded-mount-queue";
+import { bodyHints } from "./tab-layout";
 import { scheduleFinalCaretReveal } from "./final-caret-reveal";
 
 export { setEmbeddedObjectSelection } from "./embedded-object-selection";
@@ -55,15 +58,15 @@ export const visitedLabelsFacet = Facet.define<string[], string[]>({
     combine: values => values[0] || []
 });
 
-export const occurrencePathFacet = Facet.define<string[], string[]>({
+export const occurrencePathFacet = Facet.define<EmbedPath, EmbedPath>({
     combine: values => values[0] || []
 });
 
 function promoteTargetOccurrence(view: EditorView, targetBlockId: string, position: number) {
     const parentOccurrencePath = view.state.facet(occurrencePathFacet);
-    const occurrenceKey = JSON.stringify([...parentOccurrencePath, `${targetBlockId}@${position}`]);
-    promoteEmbeddedOccurrence(occurrenceKey);
-    return occurrenceKey;
+    const link = view.state.field(parsedLinksField).find(item => item.from === position);
+    if (link) promoteEmbeddedOccurrence(activationKey(parentOccurrencePath, `${targetBlockId}#${link.occurrenceId}`));
+    return JSON.stringify([...sourcePath(parentOccurrencePath), `${targetBlockId}@${position}`]);
 }
 
 export const parsedLinksField = StateField.define<ParsedLink[]>({
@@ -73,30 +76,25 @@ export const parsedLinksField = StateField.define<ParsedLink[]>({
     update(value, tr) {
         if (tr.docChanged) {
             const next = parseEmbeddedLinks(tr.state.doc.toString());
-            const oldByMappedStart = new Map<number, ParsedLink[]>();
+            // Prefer the surviving token at its mapped start. Pasting an
+            // identical reference immediately before it must create a new
+            // instance, and deleting a duplicate must not steal its identity.
+            const survivors = new Map<number, ParsedLink>();
+            const replaced = new Map<number, ParsedLink>();
             for (const link of value) {
-                // A replacement of the link itself belongs to the old start;
-                // an insertion immediately before it belongs to the new end.
-                // Check both associations, but consume each old ID only once.
-                for (const mappedStart of new Set([
-                    tr.changes.mapPos(link.from, -1),
-                    tr.changes.mapPos(link.from, 1)
-                ])) {
-                    const candidates = oldByMappedStart.get(mappedStart) ?? [];
-                    candidates.push(link);
-                    oldByMappedStart.set(mappedStart, candidates);
+                const from = tr.changes.mapPos(link.from, 1);
+                const to = tr.changes.mapPos(link.to, -1);
+                if (from < to) survivors.set(from, link);
+                else if (tr.changes.mapPos(link.from, -1) < tr.changes.mapPos(link.to, 1)) {
+                    // A toggle can replace the complete Markdown token.
+                    replaced.set(tr.changes.mapPos(link.from, -1), link);
                 }
             }
-            const reused = new Set<number>();
             return next.map(link => {
-                const candidates = oldByMappedStart.get(link.from);
-                const matchingIndex = candidates?.findIndex(previous =>
-                    !reused.has(previous.occurrenceId) &&
-                    previous.label === link.label && previous.relative === link.relative &&
-                    previous.alias === link.alias && previous.standout === link.standout
-                ) ?? -1;
-                const previous = matchingIndex >= 0 ? candidates![matchingIndex] : undefined;
-                if (previous) reused.add(previous.occurrenceId);
+                const candidate = survivors.get(link.from) ?? replaced.get(link.from);
+                const previous = candidate && candidate.label === link.label &&
+                    candidate.relative === link.relative && candidate.alias === link.alias &&
+                    candidate.standout === link.standout ? candidate : undefined;
                 return { ...link, occurrenceId: previous?.occurrenceId ?? nextEmbeddedLinkOccurrenceId++ };
             });
         }
@@ -114,6 +112,7 @@ const lastVisualMoves = new WeakMap<EditorView, {
     fromObjectSelection?: EmbeddedObjectSelection | null;
 }>();
 type EmbeddedWidgetLayoutRecord = {
+    seenInViewport?: boolean;
     height?: number;
     widthBucket?: number;
     snapshotHtml?: string;
@@ -121,6 +120,9 @@ type EmbeddedWidgetLayoutRecord = {
     dependencies?: Record<string, EmbeddedLayoutDependency>;
 };
 const embeddedWidgetLayouts = new Map<string, EmbeddedWidgetLayoutRecord>();
+// Keep the content that actually rendered separate from its live address.
+// Destruction can happen after a position shift or a pending content change.
+const renderedSignatures = new WeakMap<HTMLElement, string>();
 const lastMeasuredLayoutByIdentity = new Map<string, string>();
 const MAX_EMBEDDED_WIDGET_LAYOUTS = 1024;
 const MAX_EMBEDDED_WIDGET_SNAPSHOTS = 128;
@@ -172,7 +174,7 @@ function hasActiveExplicitReopen(dom: HTMLElement) {
 function finishExplicitReopen(dom: HTMLElement) {
     // Off-screen CM gaps still contain estimated geometry. Keep the action
     // eligible for its first visible refinement, unless newer input cancels it.
-    if (!dom.hasAttribute('data-explicit-reopen-pending') || !canSettleExplicitReopen(dom) ||
+    if (!dom.hasAttribute('data-explicit-reopen-pending') || !hasActiveExplicitReopen(dom) || !inspectReopen(dom) ||
         dom.querySelector('.cm-gap, .cm-math-editing, .cm-embedded-editing')) return;
     if (Array.from(dom.querySelectorAll<HTMLElement>('.cm-embedded-block-wrapper[data-embed-part="body"]'))
         .some(wrapper => {
@@ -185,8 +187,21 @@ function finishExplicitReopen(dom: HTMLElement) {
     delete dom.dataset.explicitReopenPending;
 }
 
+// Descendants share one pending reopen. Recheck user intent on every call
+// and always verify the final geometry afresh in finishExplicitReopen.
+const reopenReadiness = new Map<HTMLElement, boolean>();
 function canSettleExplicitReopen(dom: HTMLElement) {
     if (!hasActiveExplicitReopen(dom)) return false;
+    const owner = dom.closest<HTMLElement>('[data-explicit-reopen-pending]')!;
+    const cached = reopenReadiness.get(owner);
+    if (cached !== undefined) return cached;
+    if (!reopenReadiness.size) requestAnimationFrame(() => reopenReadiness.clear());
+    const ready = inspectReopen(owner);
+    reopenReadiness.set(owner, ready);
+    return ready;
+}
+
+function inspectReopen(dom: HTMLElement) {
     const editors = Array.from(dom.querySelectorAll<HTMLElement>('.cm-editor'))
         .filter(editor => !editor.closest('.cm-embedded-snapshot'));
     if (editors.length === 0) return false;
@@ -198,10 +213,9 @@ function canSettleExplicitReopen(dom: HTMLElement) {
     )) return false;
     const panelRect = dom.closest<HTMLElement>('[role="tabpanel"]')?.getBoundingClientRect();
     if (!panelRect) return false;
-    if (Array.from(dom.querySelectorAll<HTMLElement>('[data-editor-mounted="true"]')).some(host =>
-        !Array.from(host.querySelectorAll('.cm-editor')).some(editor =>
-            editor.closest('[data-editor-mounted="true"]') === host)
-    )) return false;
+    const mounted = '[data-editor-mounted="true"]';
+    const readyHosts = new Set(editors.map(editor => editor.closest(mounted)));
+    if (Array.from(dom.querySelectorAll(mounted)).some(host => !readyHosts.has(host))) return false;
     return editors.every(editor => {
         const view = EditorView.findFromDOM(editor);
         // Long notes legitimately keep off-screen line gaps. Only gaps in the
@@ -224,6 +238,9 @@ function canRefineEmbeddedHeight(panel: HTMLElement | null, dom: HTMLElement) {
 
 if (typeof window !== "undefined") {
     window.addEventListener("math-note-workspace-reset", () => {
+        clearFingerprints();
+        refreshAllLayouts = false;
+        widgetsByLabel.clear();
         embeddedWidgetLayouts.clear();
         lastMeasuredLayoutByIdentity.clear();
         explicitReopensByView = new WeakMap();
@@ -305,6 +322,7 @@ function panelVisualAnchor(panel: HTMLElement) {
 }
 
 function commitEmbeddedHeight(panel: HTMLElement | null, dom: HTMLElement, height: number) {
+    if (dom.style.minHeight === height + "px") return;
     const anchor = panel ? panelVisualAnchor(panel) : null;
     const anchorTop = anchor?.getBoundingClientRect().top;
     dom.style.minHeight = `${height}px`;
@@ -324,6 +342,9 @@ function captureEmbeddedWidgetSnapshot(mount: HTMLElement): string | null {
     // case retain geometry only and wait for the real editor.
     if (mount.querySelector(".cm-math-editing, .cm-embedded-editing")) return null;
 
+    // Descendant snapshots already preserve their own markup. Cloning
+    // whole subtrees at every level multiplies work on fast reversals.
+    if (mount.querySelector(".cm-editor .cm-editor")) return null;
     const clone = mount.cloneNode(true) as HTMLElement;
     clone.querySelectorAll([
         ".cm-cursorLayer",
@@ -348,36 +369,141 @@ function captureEmbeddedWidgetSnapshot(mount: HTMLElement): string | null {
     return clone.innerHTML;
 }
 
+// Bodies are immutable between edits. Keep direct edges only: closed links
+// depend on metadata, while open links also depend on the child's content.
+type FingerprintNode = { id: string; digest: string; links: { label: string; open: boolean }[] };
+const fingerprintNodes = new Map<string, FingerprintNode>();
+const parentsByChild = new Map<string, Set<string>>();
+const pendingLayouts = new Set<string>();
+const widgetsByLabel = new Map<string, Set<HTMLElement>>();
+const widgetLabels = new WeakMap<HTMLElement, string>();
+let refreshAllLayouts = false;
+
+function removeMember<T>(index: Map<string, Set<T>>, key: string, member: T) {
+    const members = index.get(key);
+    if (members?.delete(member) && !members.size) index.delete(key);
+}
+
+function addMember<T>(index: Map<string, Set<T>>, key: string, member: T) {
+    let members = index.get(key);
+    if (!members) index.set(key, members = new Set());
+    members.add(member);
+}
+
+function unregisterLayout(dom: HTMLElement) {
+    const label = widgetLabels.get(dom);
+    if (label !== undefined) removeMember(widgetsByLabel, label, dom);
+    widgetLabels.delete(dom);
+}
+
+// Only complete, acyclic subtrees are reusable at other depths. A cycle
+// or depth cutoff gets infinite height and can only be reused at the root.
+type TreeFingerprint = { digest: string; height: number };
+const treeFingerprints = new Map<string, TreeFingerprint>();
+const settingsFingerprints = new WeakMap<object, string>();
+function treeFingerprint(label: string) {
+    return embeddedTreeFingerprint(label).digest;
+}
+
+function clearFingerprints() {
+    treeFingerprints.clear();
+    fingerprintNodes.clear();
+    parentsByChild.clear();
+    pendingLayouts.clear();
+}
+
+function flushLayoutChanges() {
+    embeddedWidgetRevisionFrame = null;
+    const all = refreshAllLayouts;
+    refreshAllLayouts = false;
+    const labels = Array.from(pendingLayouts);
+    pendingLayouts.clear();
+    if (all) {
+        document.querySelectorAll<HTMLElement>('[role="tabpanel"][aria-hidden="false"]').forEach(resumeEmbeddedLayout);
+        return;
+    }
+    for (const label of labels) {
+        widgetsByLabel.get(label)?.forEach(widget => {
+            if (widget.isConnected && widget.closest('[role="tabpanel"][aria-hidden="false"]')) {
+                (widget as any).__beginEmbeddedLayoutChange?.();
+            }
+        });
+    }
+}
+
 useStore.subscribe((state, previousState) => {
-    if (state.blocksRevision === previousState.blocksRevision && state.blocksById === previousState.blocksById) return;
-    if (typeof document === "undefined") return;
-    if (embeddedWidgetRevisionFrame !== null) cancelAnimationFrame(embeddedWidgetRevisionFrame);
-    embeddedWidgetRevisionFrame = requestAnimationFrame(() => {
-        embeddedWidgetRevisionFrame = null;
-        document.querySelectorAll<HTMLElement>('.cm-embedded-block-wrapper[data-standalone-embed="true"]')
-            .forEach(widget => (widget as any).__beginEmbeddedLayoutChange?.());
-    });
+    if (state.blocksRevision !== previousState.blocksRevision || state.blockIdByLabel !== previousState.blockIdByLabel) {
+        clearFingerprints();
+        refreshAllLayouts = true;
+    } else if (state.blocksById !== previousState.blocksById) {
+        const affected = new Set<string>();
+        for (const [label, node] of fingerprintNodes) {
+            const before = previousState.blocksById[node.id];
+            const after = state.blocksById[node.id];
+            if (before?.content === after?.content && before?.title === after?.title) continue;
+            affected.add(label);
+            fingerprintNodes.delete(label);
+            for (const link of node.links) {
+                if (link.open) removeMember(parentsByChild, link.label, label);
+            }
+        }
+        // Set iteration also visits newly added ancestors, once even in cycles.
+        for (const label of affected) {
+            treeFingerprints.delete(label);
+            pendingLayouts.add(label);
+            parentsByChild.get(label)?.forEach(parent => affected.add(parent));
+        }
+    } else return;
+    if (typeof document === "undefined" || embeddedWidgetRevisionFrame !== null) return;
+    if (refreshAllLayouts || pendingLayouts.size) embeddedWidgetRevisionFrame = requestAnimationFrame(flushLayoutChanges);
 });
 
-function embeddedTreeFingerprint(label: string, visited = new Set<string>(), depth = 0): string {
+export function resumeEmbeddedLayout(panel: HTMLElement) {
+    panel.querySelectorAll<HTMLElement>('.cm-embedded-block-wrapper[data-standalone-embed="true"]')
+        .forEach(widget => (widget as any).__beginEmbeddedLayoutChange?.());
+}
+
+function embeddedTreeFingerprint(label: string, visited = new Set<string>(), depth = 0): TreeFingerprint {
+    const cached = treeFingerprints.get(label);
+    if (cached && (depth === 0 || depth + cached.height <= 24)) return cached;
     const store = useStore.getState();
     const blockId = store.blockIdByLabel[label];
     const block = blockId ? store.blocksById[blockId] : undefined;
     if (!block || visited.has(block.id) || depth >= 24) {
-        return embeddedContentFingerprint(`${blockId || label}:${block?.title || ""}`);
+        return {
+            digest: embeddedContentFingerprint(`${blockId || label}:${block?.title || ""}`),
+            height: block ? Infinity : 0
+        };
     }
     const nextVisited = new Set(visited);
     nextVisited.add(block.id);
-    const content = block.content || "";
-    const descendants = parseEmbeddedLinks(content).map(link => {
-        const childLabel = resolveEmbeddedLabel(link, label);
+    let node = fingerprintNodes.get(label);
+    if (!node) {
+        const content = block.content || "";
+        const links = parseEmbeddedLinks(content).map(link => ({
+            label: resolveEmbeddedLabel(link, label), open: link.open
+        }));
+        for (const link of links) {
+            if (link.open) addMember(parentsByChild, link.label, label);
+        }
+        node = { id: block.id, digest: embeddedContentFingerprint(content), links };
+        fingerprintNodes.set(label, node);
+    }
+    let height = 1;
+    const descendants = node.links.map(({ label: childLabel, open }) => {
+        if (open) {
+            const child = embeddedTreeFingerprint(childLabel, nextVisited, depth + 1);
+            height = Math.max(height, child.height + 1);
+            return `${childLabel}:${child.digest}`;
+        }
         const childId = store.blockIdByLabel[childLabel];
         const child = childId ? store.blocksById[childId] : undefined;
-        return link.open
-            ? `${childLabel}:${embeddedTreeFingerprint(childLabel, nextVisited, depth + 1)}`
-            : `${childLabel}:${embeddedContentFingerprint(`${childId || ""}:${child?.title || ""}`)}`;
+        return `${childLabel}:${embeddedContentFingerprint(`${childId || ""}:${child?.title || ""}`)}`;
     }).join("|");
-    return embeddedContentFingerprint(`${block.id}:${block.title}:${content}:${descendants}`);
+    const digest = embeddedContentFingerprint(`${block.id}:${block.title}:${node.digest}:${descendants}`);
+    const result = { digest, height };
+    if (!depth || Number.isFinite(height)) treeFingerprints.set(label, result);
+    return result;
 }
 
 function preserveEmbeddedTogglePosition(view: EditorView, position: number, initialY: number) {
@@ -570,7 +696,7 @@ class EmbeddedBlockWidget extends WidgetType {
     root: Root | null = null;
     ownerView: EditorView | null = null;
 
-    public stateRef: { pos: number, length: number };
+    public stateRef: EmbedPosition;
 
     private layoutDescriptor() {
         const store = useStore.getState();
@@ -589,19 +715,24 @@ class EmbeddedBlockWidget extends WidgetType {
         };
         visit(fullLabel, true);
         return {
-            identity: JSON.stringify([this.occurrencePath, store.blockIdByLabel[fullLabel] || fullLabel,
-                this.from, this.renderPart, this.text, store.settings]),
+            identity: JSON.stringify([sourcePath(this.occurrencePath), store.blockIdByLabel[fullLabel] || fullLabel,
+                this.stateRef.pos, this.renderPart, this.text, store.settings]),
             dependencies
         };
     }
 
     private retainedLayout() {
         const exact = embeddedWidgetLayouts.get(this.occurrenceKey());
-        if (exact?.height !== undefined) return exact;
+        if (exact?.height !== undefined) {
+            // A warm editor outside the viewport can measure its children
+            // before they mount. Prefer the complete tree until first seen.
+            if (!exact.seenInViewport && this.preparedHeight > exact.height + 8) return undefined;
+            return exact;
+        }
         const descriptor = this.layoutDescriptor();
         const previousKey = lastMeasuredLayoutByIdentity.get(descriptor.identity);
         const previous = previousKey ? embeddedWidgetLayouts.get(previousKey) : undefined;
-        return previous?.dependencies && isEmbeddedLayoutHydration(previous.dependencies, descriptor.dependencies)
+        return previous?.dependencies && this.preparedHeight < 0 && isEmbeddedLayoutHydration(previous.dependencies, descriptor.dependencies)
             ? previous : undefined;
     }
 
@@ -612,16 +743,27 @@ class EmbeddedBlockWidget extends WidgetType {
         replaceEmbeddedWidgetHeight(key, height, widthBucket, descriptor);
     }
 
-    private occurrenceKey() {
+    private layoutSignature() {
         const parsed = parseEmbeddedText(this.text);
         const fullLabel = resolveEmbeddedLabel(parsed, this.parentLabel);
         const state = useStore.getState();
         const targetId = state.blockIdByLabel[fullLabel];
-        const layoutSettingsFingerprint = embeddedContentFingerprint(JSON.stringify(state.settings || {}));
-        return JSON.stringify([
-            ...this.occurrencePath,
-            `${targetId || fullLabel}@${this.from}:${this.renderPart}:${embeddedTreeFingerprint(fullLabel)}:${layoutSettingsFingerprint}`
-        ]);
+        let layoutSettingsFingerprint = settingsFingerprints.get(state.settings);
+        if (layoutSettingsFingerprint === undefined) {
+            layoutSettingsFingerprint = embeddedContentFingerprint(JSON.stringify(state.settings));
+            settingsFingerprints.set(state.settings, layoutSettingsFingerprint);
+        }
+        return `${targetId || fullLabel}:${this.renderPart}:${treeFingerprint(fullLabel)}:${layoutSettingsFingerprint}`;
+    }
+
+    private occurrenceKey(signature = this.layoutSignature()) {
+        return JSON.stringify([...sourcePath(this.occurrencePath), this.stateRef.pos, signature]);
+    }
+
+    private renderedKey(dom: HTMLElement) {
+        const signature = this.layoutSignature();
+        renderedSignatures.set(dom, signature);
+        return this.occurrenceKey(signature);
     }
 
     private isStandaloneOpen() {
@@ -637,9 +779,11 @@ class EmbeddedBlockWidget extends WidgetType {
         return parseEmbeddedText(this.text).open && this.renderPart === "title" && this.isStandaloneOpen();
     }
 
+    preparedHeight = -1;
+
     get estimatedHeight() {
         if (!this.retainsBlockHeight() && !this.retainsTitleEstimate()) return -1;
-        return this.retainedLayout()?.height ?? -1;
+        return this.retainedLayout()?.height ?? this.preparedHeight;
     }
 
     private applyStandaloneLayout(dom: HTMLElement) {
@@ -653,7 +797,15 @@ class EmbeddedBlockWidget extends WidgetType {
     }
 
     private reserveRetainedHeight(dom: HTMLElement) {
-        const height = this.estimatedHeight;
+        if (!this.retainsBlockHeight() && !this.retainsTitleEstimate()) return;
+        const height = this.retainedLayout()?.height ?? -1;
+        if (height < 5 && this.preparedHeight >= 5) {
+            // Losing this space while the React mount is empty clamps a
+            // jump to the end. Release it when the live body settles.
+            dom.style.minHeight = this.preparedHeight + "px";
+            dom.dataset.preparingBody = "true";
+            return;
+        }
         if (height < 5) return;
         dom.dataset.reservedWidgetHeight = String(height);
         dom.style.height = `${height}px`;
@@ -681,19 +833,46 @@ class EmbeddedBlockWidget extends WidgetType {
         const mount = dom.querySelector<HTMLElement>(":scope > .cm-embedded-react-mount");
         if (!mount) return;
         const panel = dom.closest<HTMLElement>('[role="tabpanel"]');
+        // An already mounted but distant body can receive a better estimate
+        // during idle preparation. Hold it until the live viewport arrives.
+        if (panel && this.preparedHeight > 0 && !this.retainedLayout() &&
+            !canRefineEmbeddedHeight(panel, dom) && typeof IntersectionObserver !== "undefined") {
+            delete dom.dataset.reservedWidgetHeight;
+            dom.style.removeProperty("height");
+            dom.style.removeProperty("overflow");
+            dom.style.minHeight = this.preparedHeight + "px";
+            dom.dataset.preparingBody = "true";
+            const observer = new IntersectionObserver(entries => {
+                if (!entries.some(e => e.isIntersecting)) return;
+                observer.disconnect();
+                if ((dom as any).__embeddedWidgetOwner === this) this.observeRenderedHeight(dom, view);
+            }, { root: panel });
+            observer.observe(dom);
+            (dom as any).__embeddedHeightObserver = observer;
+            view.requestMeasure();
+            return;
+        }
         const hasTransientEditingGeometry = () => !!dom.querySelector(".cm-math-editing, .cm-embedded-editing");
-        const ownEditorReady = () => {
+        const label = resolveEmbeddedLabel(parseEmbeddedText(this.text), this.parentLabel);
+        const currentContent = () => {
+            const state = useStore.getState();
+            return state.blocksById[state.blockIdByLabel[label]]?.content;
+        };
+        const ownEditorReady = (content = currentContent()) => {
             const editor = Array.from(mount.querySelectorAll<HTMLElement>('.cm-editor'))
                 .find(element => element.closest('.cm-embedded-block-wrapper') === dom);
             const editorView = editor && EditorView.findFromDOM(editor);
-            const label = resolveEmbeddedLabel(parseEmbeddedText(this.text), this.parentLabel);
-            const state = useStore.getState();
-            const content = state.blocksById[state.blockIdByLabel[label]]?.content;
-            return !!editorView && content !== undefined && editorView.state.doc.toString() === content;
+            return !!editorView && editorView.state.doc.toString() === content;
         };
         let layoutGeneration = 0;
+        let deferred = false;
+        const deferIfHidden = () => {
+            deferred = panel?.getAttribute("aria-hidden") === "true";
+            return deferred;
+        };
         const beginLayoutChange = () => {
             if ((dom as any).__embeddedWidgetOwner !== this) return;
+            if (deferIfHidden()) return;
             const generation = ++layoutGeneration;
             const pendingKey = this.occurrenceKey();
             const pendingWidthBucket = Math.max(1, Math.round(mount.clientWidth / 8) * 8);
@@ -718,12 +897,17 @@ class EmbeddedBlockWidget extends WidgetType {
             let stableFrames = 0;
             const sample = () => {
                 if (generation !== layoutGeneration || (dom as any).__embeddedWidgetOwner !== this || !dom.isConnected || !mount.isConnected) return;
+                if (deferIfHidden()) return;
+                // Missing and circular references have no editor. A later load
+                // or a renderer mount will start a fresh measurement.
+                const content = currentContent();
+                if (content === undefined || this.visitedLabels.includes(label)) return;
                 if (((panel && isEmbeddedPanelScrolling(panel)) && !canSettleExplicitReopen(dom)) ||
-                    hasTransientEditingGeometry() || !ownEditorReady()) {
+                    hasTransientEditingGeometry() || !ownEditorReady(content)) {
                     // A just-reopened tree can become completely measured on
                     // the next frame. A 100 ms poll adds an avoidable visible
                     // reservation after its renderer is already ready.
-                    if (hasActiveExplicitReopen(dom) && ownEditorReady() && !hasTransientEditingGeometry()) {
+                    if (hasActiveExplicitReopen(dom) && ownEditorReady(content) && !hasTransientEditingGeometry()) {
                         (dom as any).__embeddedLayoutFrame = requestAnimationFrame(sample);
                     } else {
                         (dom as any).__embeddedLayoutTimer = setTimeout(sample, 100);
@@ -744,7 +928,7 @@ class EmbeddedBlockWidget extends WidgetType {
                     (dom as any).__embeddedLayoutFrame = requestAnimationFrame(sample);
                     return;
                 }
-                const key = this.occurrenceKey();
+                const key = this.renderedKey(dom);
                 const widthBucket = Math.max(1, Math.round(mount.clientWidth / 8) * 8);
                 const cachedLayout = this.retainedLayout();
                 const cachedHeight = cachedLayout?.height;
@@ -762,17 +946,25 @@ class EmbeddedBlockWidget extends WidgetType {
                 const settledHeight = sameLayoutCache && !staleLargeReservation
                     ? Math.max(cachedHeight, measuredHeight)
                     : measuredHeight;
-                dom.dataset.widgetOccurrenceKey = key;
                 dom.dataset.settledOccurrenceKey = key;
                 dom.dataset.settledWidthBucket = String(widthBucket);
                 this.cacheMeasuredHeight(key, settledHeight, widthBucket);
+                const record = embeddedWidgetLayouts.get(key);
+                if (record && canRefineEmbeddedHeight(panel, dom)) record.seenInViewport = true;
+                delete dom.dataset.preparingBody;
                 commitEmbeddedHeight(panel, dom, settledHeight);
                 finishExplicitReopen(dom);
                 view.requestMeasure();
             };
             (dom as any).__embeddedLayoutFrame = requestAnimationFrame(sample);
         };
-        (dom as any).__beginEmbeddedLayoutChange = beginLayoutChange;
+        // Store updates also arrive for every background source load. Only
+        // restart a settled widget when its own rendered tree changed.
+        widgetLabels.set(dom, label);
+        addMember(widgetsByLabel, label, dom);
+        (dom as any).__beginEmbeddedLayoutChange = () => {
+            if (deferred || dom.dataset.settledOccurrenceKey !== this.occurrenceKey()) beginLayoutChange();
+        };
         delete dom.dataset.reservedWidgetHeight;
         dom.style.removeProperty("height");
         dom.style.removeProperty("overflow");
@@ -786,15 +978,14 @@ class EmbeddedBlockWidget extends WidgetType {
         // A loading skeleton is not measured editor geometry. Retaining its
         // height across hydration can leave a small reservation until the next
         // edit, at which point a bottom-aligned tab unexpectedly scrolls.
-        if (initialHeight >= 5 && ownEditorReady()) {
-            const key = this.occurrenceKey();
+        if (initialHeight >= 5 && ownEditorReady() && !dom.dataset.preparingBody) {
+            const key = this.renderedKey(dom);
             const widthBucket = Math.max(1, Math.round(mount.clientWidth / 8) * 8);
             const cachedLayout = this.retainedLayout();
             const measuredHeight = cachedLayout?.height !== undefined && cachedLayout.widthBucket === widthBucket &&
                 ((panel && isEmbeddedPanelScrolling(panel)) || !canRefineEmbeddedHeight(panel, dom))
                 ? Math.max(cachedLayout.height, Math.ceil(initialHeight))
                 : Math.ceil(initialHeight);
-            dom.dataset.widgetOccurrenceKey = key;
             dom.dataset.settledOccurrenceKey = key;
             dom.dataset.settledWidthBucket = String(widthBucket);
             this.cacheMeasuredHeight(key, measuredHeight, widthBucket);
@@ -815,7 +1006,7 @@ class EmbeddedBlockWidget extends WidgetType {
         if ((dom as any).__embeddedWidgetOwner !== this || !dom.isConnected) return;
         const mount = dom.querySelector<HTMLElement>(":scope > .cm-embedded-react-mount");
         const snapshot = dom.querySelector<HTMLElement>(":scope > .cm-embedded-snapshot");
-        if (snapshot && mount) {
+        if (snapshot && mount?.firstChild) {
             snapshot.remove();
             mount.style.removeProperty("visibility");
             mount.style.removeProperty("position");
@@ -826,10 +1017,9 @@ class EmbeddedBlockWidget extends WidgetType {
         if (this.retainsTitleEstimate() && mount) {
             const height = mount.getBoundingClientRect().height;
             if (height >= 5) {
-                const key = this.occurrenceKey();
+                const key = this.renderedKey(dom);
                 const widthBucket = Math.max(1, Math.round(mount.clientWidth / 8) * 8);
                 this.cacheMeasuredHeight(key, Math.ceil(height), widthBucket);
-                dom.dataset.widgetOccurrenceKey = key;
                 view.requestMeasure();
             }
             return;
@@ -841,7 +1031,7 @@ class EmbeddedBlockWidget extends WidgetType {
         public text: string, 
         public parentLabel: string, 
         public visitedLabels: string[],
-        public occurrencePath: string[],
+        public occurrencePath: EmbedPath,
         public from: number, 
         public to: number,
         public parentReadOnly: boolean,
@@ -851,22 +1041,21 @@ class EmbeddedBlockWidget extends WidgetType {
         public keyboardSelectionEdge?: "before" | "after",
         public renderPart: "full" | "title" | "body" = "full",
         public occurrenceId: number = 0,
-        public isDeleteSelected: boolean = false,
-        existingStateRef?: { pos: number, length: number }
+        public isDeleteSelected: boolean = false
     ) {
         super();
-        this.stateRef = existingStateRef || { pos: from, length: to - from };
-        this.stateRef.pos = from;
-        this.stateRef.length = to - from;
+        this.stateRef = new EmbedPosition(occurrenceId, from, to - from);
     }
 
     eq(other: EmbeddedBlockWidget) {
-        return this.text === other.text && 
+        return this.from === other.from && this.to === other.to && this.samePresentation(other);
+    }
+
+    private samePresentation(other: EmbeddedBlockWidget) {
+        return this.preparedHeight === other.preparedHeight && this.text === other.text &&
                this.parentLabel === other.parentLabel && 
                JSON.stringify(this.visitedLabels) === JSON.stringify(other.visitedLabels) &&
-               JSON.stringify(this.occurrencePath) === JSON.stringify(other.occurrencePath) &&
-               this.from === other.from &&
-               this.to === other.to &&
+               this.occurrencePath === other.occurrencePath &&
                this.parentReadOnly === other.parentReadOnly &&
                this.isAtEndOfLine === other.isAtEndOfLine &&
                this.isAtStartOfLine === other.isAtStartOfLine &&
@@ -875,6 +1064,44 @@ class EmbeddedBlockWidget extends WidgetType {
                this.isDeleteSelected === other.isDeleteSelected &&
                this.renderPart === other.renderPart &&
                this.occurrenceId === other.occurrenceId;
+    }
+
+    private toggle(view: EditorView, e?: React.MouseEvent) {
+        const { pos: from, length } = this.stateRef;
+        const to = from + length;
+        const coords = view.coordsAtPos(from);
+        const initialY = coords ? coords.top : 0;
+
+        if (view.state.readOnly) {
+            const open = parseEmbeddedText(this.text).open;
+            view.dispatch({ effects: setTransientEmbeddedOpen.of({ from, open: !open }) });
+            preserveEmbeddedTogglePosition(view, from, initialY);
+            return;
+        }
+        const doc = view.state.doc.toString();
+        const slice = doc.slice(from, to);
+        if (slice.startsWith("[[") && slice.endsWith("]]")) {
+            const inner = slice.slice(2, -2);
+            const isClosing = parseEmbeddedLinks(slice)[0]?.open ?? false;
+            const toggledText = `[[${setEmbeddedOpen(inner, !isClosing)}]]`;
+            if (!isClosing) markExplicitReopen(view, from);
+
+            if (isClosing && !e) {
+                view.dispatch({
+                    changes: { from, to, insert: toggledText },
+                    selection: { anchor: from + toggledText.length },
+                    userEvent: "input"
+                });
+                view.focus();
+            } else {
+                view.dispatch({
+                    changes: { from, to, insert: toggledText },
+                    userEvent: "input"
+                });
+            }
+
+            preserveEmbeddedTogglePosition(view, from, initialY);
+        }
     }
 
     toDOM(view: EditorView) {
@@ -887,7 +1114,7 @@ class EmbeddedBlockWidget extends WidgetType {
         dom.dataset.embedFrom = String(this.from);
         dom.dataset.embedTo = String(this.to);
         dom.dataset.embedPart = this.renderPart;
-        dom.dataset.widgetOccurrenceKey = this.occurrenceKey();
+        renderedSignatures.set(dom, this.layoutSignature());
         (dom as any).__embeddedWidgetOwner = this;
         this.ownerView = view;
         this.applyStandaloneLayout(dom);
@@ -921,9 +1148,10 @@ class EmbeddedBlockWidget extends WidgetType {
         }
         dom.appendChild(mount);
 
-        this.root = createRoot(mount);
-        (dom as any).__root = this.root;
-        this.root.render(
+        const root = createRoot(mount);
+        this.root = root;
+        (dom as any).__root = root;
+        const content = (
             <EmbeddedBlockUI 
                 text={this.text}
                 parentLabel={this.parentLabel}
@@ -939,46 +1167,20 @@ class EmbeddedBlockWidget extends WidgetType {
                 isDeleteSelected={this.isDeleteSelected}
                 renderPart={this.renderPart}
                 onRendererReady={() => this.finishRenderedDOM(dom, view)}
-                toggleOpen={(e?: React.MouseEvent) => {
-                    const coords = view.coordsAtPos(this.from);
-                    const initialY = coords ? coords.top : 0;
-
-                    if (view.state.readOnly) {
-                        const open = parseEmbeddedText(this.text).open;
-                        view.dispatch({ effects: setTransientEmbeddedOpen.of({ from: this.from, open: !open }) });
-                        preserveEmbeddedTogglePosition(view, this.from, initialY);
-                        return;
-                    }
-                    const doc = view.state.doc.toString();
-                    const slice = doc.slice(this.from, this.to);
-                    if (slice.startsWith("[[") && slice.endsWith("]]")) {
-                        const inner = slice.slice(2, -2);
-                        const isClosing = parseEmbeddedLinks(slice)[0]?.open ?? false;
-                        const toggledText = `[[${setEmbeddedOpen(inner, !isClosing)}]]`;
-                        if (!isClosing) markExplicitReopen(view, this.from);
-                        
-                        if (isClosing && !e) {
-                            view.dispatch({
-                                changes: { from: this.from, to: this.to, insert: toggledText },
-                                selection: { anchor: this.from + toggledText.length },
-                                userEvent: "input"
-                            });
-                            view.focus();
-                        } else {
-                            view.dispatch({
-                                changes: { from: this.from, to: this.to, insert: toggledText },
-                                userEvent: "input"
-                            });
-                        }
-
-                        preserveEmbeddedTogglePosition(view, this.from, initialY);
-                    }
-                }}
+                toggleOpen={e => this.toggle(view, e)}
             />
         );
-        requestAnimationFrame(() => {
-            this.finishRenderedDOM(dom, view);
-        });
+        const render = () => {
+            if ((dom as any).__embeddedWidgetOwner !== this) return;
+            root.render(content);
+            requestAnimationFrame(() => this.finishRenderedDOM(dom, view));
+        };
+        // Prioritize scroll-driven gaps. Cached snapshots cover remounts
+        // while the live editor and its ancestors finish rendering.
+        const panel = this.retainsBlockHeight() && !snapshotHtml && !view.hasFocus &&
+            !dom.dataset.explicitReopenPending && view.dom.closest<HTMLElement>('[role="tabpanel"]');
+        if (panel && isEmbeddedPanelScrolling(panel)) scheduleEmbeddedMount(dom, panel, mount, render);
+        else render();
         return dom;
     }
 
@@ -996,12 +1198,28 @@ class EmbeddedBlockWidget extends WidgetType {
             dom.dataset.embedPart !== this.renderPart) return false;
         const root = (dom as any).__root as Root | undefined;
         if (!root) return false;
+        // CodeMirror can replace a tile with an equivalent widget without
+        // calling updateDOM. The mounted owner holds the live callbacks.
+        const owner = (dom as any).__embeddedWidgetOwner as EmbeddedBlockWidget | undefined;
+        if (owner?.ownerView === view && this.occurrenceId && this.samePresentation(owner) &&
+            this.to - this.from === owner.stateRef.length && this.from !== owner.stateRef.pos) {
+            dom.dataset.embedFrom = String(this.from);
+            dom.dataset.embedTo = String(this.to);
+            owner.stateRef.move(this.from);
+            return true;
+        }
+        if (owner?.ownerView === view && owner.text === this.text && owner.stateRef.length === this.to - this.from) {
+            this.stateRef = owner.stateRef;
+            this.stateRef.move(this.from);
+        }
+        cancelEmbeddedMount(dom);
 
         ((dom as any).__embeddedHeightObserver as ResizeObserver | undefined)?.disconnect();
         const layoutFrame = (dom as any).__embeddedLayoutFrame as number | undefined;
         if (layoutFrame !== undefined) cancelAnimationFrame(layoutFrame);
         const layoutTimer = (dom as any).__embeddedLayoutTimer as ReturnType<typeof setTimeout> | undefined;
         if (layoutTimer !== undefined) clearTimeout(layoutTimer);
+        unregisterLayout(dom);
         delete (dom as any).__beginEmbeddedLayoutChange;
         (dom as any).__embeddedWidgetOwner = this;
         if (this.ownerView !== view) unregisterEmbedWrapper(this.ownerView, dom);
@@ -1010,7 +1228,7 @@ class EmbeddedBlockWidget extends WidgetType {
         dom.dataset.embedFrom = String(this.from);
         dom.dataset.embedTo = String(this.to);
         dom.dataset.embedPart = this.renderPart;
-        dom.dataset.widgetOccurrenceKey = this.occurrenceKey();
+        renderedSignatures.set(dom, this.layoutSignature());
         this.applyStandaloneLayout(dom);
         if (root) {
             root.render(
@@ -1029,41 +1247,7 @@ class EmbeddedBlockWidget extends WidgetType {
                     isDeleteSelected={this.isDeleteSelected}
                     renderPart={this.renderPart}
                     onRendererReady={() => this.finishRenderedDOM(dom, view)}
-                    toggleOpen={(e?: React.MouseEvent) => {
-                        const coords = view.coordsAtPos(this.from);
-                        const initialY = coords ? coords.top : 0;
-
-                        if (view.state.readOnly) {
-                            const open = parseEmbeddedText(this.text).open;
-                            view.dispatch({ effects: setTransientEmbeddedOpen.of({ from: this.from, open: !open }) });
-                            preserveEmbeddedTogglePosition(view, this.from, initialY);
-                            return;
-                        }
-                        const doc = view.state.doc.toString();
-                        const slice = doc.slice(this.from, this.to);
-                        if (slice.startsWith("[[") && slice.endsWith("]]")) {
-                            const inner = slice.slice(2, -2);
-                            const isClosing = parseEmbeddedLinks(slice)[0]?.open ?? false;
-                            const newText = `[[${setEmbeddedOpen(inner, !isClosing)}]]`;
-                            if (!isClosing) markExplicitReopen(view, this.from);
-                            
-                            if (isClosing && !e) {
-                                view.dispatch({
-                                    changes: { from: this.from, to: this.to, insert: newText },
-                                    selection: { anchor: this.from + newText.length },
-                                    userEvent: "input"
-                                });
-                                view.focus();
-                            } else {
-                                view.dispatch({
-                                    changes: { from: this.from, to: this.to, insert: newText },
-                                    userEvent: "input"
-                                });
-                            }
-
-                            preserveEmbeddedTogglePosition(view, this.from, initialY);
-                        }
-                    }}
+                    toggleOpen={e => this.toggle(view, e)}
                 />
             );
             requestAnimationFrame(() => {
@@ -1075,15 +1259,15 @@ class EmbeddedBlockWidget extends WidgetType {
     }
 
     destroy(dom: HTMLElement) {
-        if ((dom as any).__embeddedWidgetOwner === this) {
-            delete (dom as any).__embeddedWidgetOwner;
-        }
+        cancelEmbeddedMount(dom);
+        const owner = (dom as any).__embeddedWidgetOwner as EmbeddedBlockWidget | undefined;
+        delete (dom as any).__embeddedWidgetOwner;
         if (this.retainsTitleEstimate()) {
             const mount = dom.querySelector<HTMLElement>(":scope > .cm-embedded-react-mount");
             if (mount) {
                 const height = mount.getBoundingClientRect().height;
                 if (height >= 5) {
-                    const key = dom.dataset.widgetOccurrenceKey || this.occurrenceKey();
+                    const key = this.occurrenceKey(renderedSignatures.get(dom));
                     const widthBucket = Math.max(1, Math.round(mount.clientWidth / 8) * 8);
                     this.cacheMeasuredHeight(key, Math.ceil(height), widthBucket);
                 }
@@ -1095,7 +1279,7 @@ class EmbeddedBlockWidget extends WidgetType {
                 .some(editor => editor.closest('.cm-embedded-block-wrapper') === dom && EditorView.findFromDOM(editor));
             // Viewport removal must not turn a still-loading placeholder into
             // a retained measurement either.
-            if (mount && mount.style.visibility !== "hidden" && hasBodyEditor) {
+            if (mount && !dom.dataset.preparingBody && mount.style.visibility !== "hidden" && hasBodyEditor) {
                 // Capture the exact outer height synchronously while every
                 // descendant still exists. ResizeObserver delivery can lag
                 // behind a scroll-driven viewport removal, especially in a
@@ -1117,7 +1301,7 @@ class EmbeddedBlockWidget extends WidgetType {
                 // this off-screen DOM still contains the previous expanded
                 // render. Cache the measurement under the key that produced
                 // this DOM, never under the newer tree's key.
-                const key = dom.dataset.widgetOccurrenceKey || this.occurrenceKey();
+                const key = this.occurrenceKey(renderedSignatures.get(dom));
                 const cachedLayout = embeddedWidgetLayouts.get(key);
                 const panel = dom.closest<HTMLElement>('[role="tabpanel"]');
                 // An off-screen CodeMirror replaces real lines with estimated
@@ -1137,13 +1321,14 @@ class EmbeddedBlockWidget extends WidgetType {
                 else forgetEmbeddedWidgetSnapshot(key);
             }
         }
-        unregisterEmbedWrapper(this.ownerView, dom);
+        unregisterEmbedWrapper(owner?.ownerView ?? this.ownerView, dom);
         this.ownerView = null;
         ((dom as any).__embeddedHeightObserver as ResizeObserver | undefined)?.disconnect();
         const layoutFrame = (dom as any).__embeddedLayoutFrame as number | undefined;
         if (layoutFrame !== undefined) cancelAnimationFrame(layoutFrame);
         const layoutTimer = (dom as any).__embeddedLayoutTimer as ReturnType<typeof setTimeout> | undefined;
         if (layoutTimer !== undefined) clearTimeout(layoutTimer);
+        unregisterLayout(dom);
         delete (dom as any).__beginEmbeddedLayoutChange;
         const root = (dom as any).__root as Root;
         if (root) {
@@ -1239,6 +1424,8 @@ function buildEmbeddedDecorations(state: import("@codemirror/state").EditorState
             });
             if (effectiveOpen) {
                 const bodyPosition = link.to;
+                const body = makeWidget("body");
+                body.preparedHeight = state.field(bodyHints, false)?.get(link.from)?.height ?? -1;
                 decos.push({
                     // Keep the expansion at the embedded token boundary. A
                     // block widget at link.to splits the visual line there, so
@@ -1249,7 +1436,7 @@ function buildEmbeddedDecorations(state: import("@codemirror/state").EditorState
                     from: bodyPosition,
                     to: bodyPosition,
                     deco: Decoration.widget({
-                        widget: makeWidget("body"),
+                        widget: body,
                         block: true,
                         // inlineOrder allows a block widget to live between two
                         // inline fragments of the same Markdown source line.
@@ -1286,7 +1473,9 @@ export const embeddedBlockPlugin = StateField.define<DecorationSet>({
         return buildEmbeddedDecorations(state);
     },
     update(decorations, tr) {
-        if (tr.docChanged || tr.selection || tr.startState.readOnly !== tr.state.readOnly ||
+        if (tr.startState.field(bodyHints, false) !== tr.state.field(bodyHints, false) ||
+            tr.docChanged || tr.selection || tr.startState.readOnly !== tr.state.readOnly ||
+            tr.startState.facet(occurrencePathFacet) !== tr.state.facet(occurrencePathFacet) ||
             foldedRanges(tr.startState) !== foldedRanges(tr.state) ||
             tr.startState.field(parsedRangesField, false) !== tr.state.field(parsedRangesField, false) ||
             tr.effects.some(e => e.is(setEditorFocus) || e.is(setFindHighlight) || e.is(setEmbeddedObjectSelection) || e.is(setTransientEmbeddedOpen) || e.is(clearTransientEmbeddedOpen))) {

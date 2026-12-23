@@ -23,8 +23,8 @@ function buildCommit() {
  * CodeMirror intentionally keeps its DOM viewport small and does not expose
  * its pixel margin as a public facet. Open embeds are block widgets, so they
  * cannot mount their real nested editors until that viewport reaches them.
- * Patch the pinned CodeMirror build at bundle time to keep three screen
- * heights of the real renderer ready on either side of the visible panel.
+ * Keep three screens on either side at rest. Shift up to one screen of
+ * that budget toward the direction of travel, leaving room for reversal.
  *
  * Keeping this as a build transform (rather than editing node_modules) makes
  * installs reproducible. The explicit pattern checks fail loudly when a
@@ -33,7 +33,45 @@ function buildCommit() {
 function addCodeMirrorRenderAhead(source: string) {
   if (source.includes('mathNoteRenderAheadMargin')) return source;
 
+  // Use the same bounds in getViewport and viewportIsAppropriate. A jump
+  // goes straight to its destination. Small reversals reuse the recent rows.
+  const readingWindow = `let viewHeight = Math.max(1, Math.min(this.editorHeight, this.pixelViewport.bottom - this.pixelViewport.top));
+        let mathNoteRenderAheadMargin = Math.max(1000, viewHeight * ${CODEMIRROR_RENDER_AHEAD_SCREENS * 2});
+        let mathNoteMarginTop = 0.5 - Math.max(-1/6, Math.min(1/6, bias * 3 / mathNoteRenderAheadMargin));`;
   const replacements: Array<[string, string]> = [
+    // Setting editability after attachment forces style work across nested
+    // editors. Seed the attribute cache too, so later facet changes still diff.
+    ['this.scrollDOM.appendChild(this.contentDOM);',
+     `this.scrollDOM.appendChild(this.contentDOM);
+        if (config.state) {
+            this.contentAttrs.contenteditable = config.state.facet(editable) ? "true" : "false";
+            this.contentDOM.setAttribute("contenteditable", this.contentAttrs.contenteditable);
+        }`],
+    // Carry nonvisual line estimates through CodeMirror's existing height
+    // map. The normal measured branch always wins for visible text.
+    ['class LineDecoration extends Decoration {',
+     'class LineDecoration extends Decoration {\n    get heightRelevant() { return this.spec.noteLineHeight > 0; }'],
+    ['return other instanceof LineDecoration &&',
+     'return other instanceof LineDecoration && this.spec.noteLineHeight === other.spec.noteLineHeight &&'],
+    ['        if (from < to || deco.heightRelevant) {',
+     `        if (deco instanceof LineDecoration && deco.heightRelevant) {
+            this.ensureLine().noteLineHeight = deco.spec.noteLineHeight;
+            return;
+        }
+        if (from < to || deco.heightRelevant) {`],
+    ['Math.max(this.widgetHeight, oracle.heightForLine(this.length - this.collapsed))',
+     'Math.max(this.widgetHeight, this.noteLineHeight ?? oracle.heightForLine(this.length - this.collapsed))'],
+    // basicMouseSelection measures once before focus and again with the
+    // same press after focus. Revealing Markdown between those reads could
+    // turn one click into a drag. Later mousemove events still hit-test.
+    [
+      'function basicMouseSelection(view, event) {',
+      'function basicMouseSelection(view, event) {\n    const pressEvent = event;'
+    ],
+    [
+      'let cur = view.posAndSideAtCoords({ x: event.clientX, y: event.clientY }, false), removed;',
+      'let cur = event === pressEvent ? start : view.posAndSideAtCoords({ x: event.clientX, y: event.clientY }, false), removed;'
+    ],
     [
       '        let viewport = heightChanges.length ? this.mapViewport(this.viewport, update.changes) : this.viewport;',
       '        let viewport = heightChanges.length ? this.mapViewport(this.viewport, update.changes) : this.viewport;\n        if (!update.changes.empty) this.viewport = viewport;'
@@ -41,11 +79,12 @@ function addCodeMirrorRenderAhead(source: string) {
 
     [
       'let marginTop = 0.5 - Math.max(-0.5, Math.min(0.5, bias / 1000 /* VP.Margin */ / 2));',
-      `let viewHeight = Math.max(1, Math.min(this.editorHeight, this.pixelViewport.bottom - this.pixelViewport.top));\n        let mathNoteRenderAheadMargin = Math.max(1000, viewHeight * ${CODEMIRROR_RENDER_AHEAD_SCREENS * 2});\n        let marginTop = 0.5 - Math.max(-0.5, Math.min(0.5, bias / mathNoteRenderAheadMargin / 2));`
+      `${readingWindow}
+        let marginTop = mathNoteMarginTop;`
     ],
     [
       'let viewport = new Viewport(map.lineAt(visibleTop - marginTop * 1000 /* VP.Margin */, QueryType.ByHeight, oracle, 0, 0).from, map.lineAt(visibleBottom + (1 - marginTop) * 1000 /* VP.Margin */, QueryType.ByHeight, oracle, 0, 0).to);',
-      `let viewport = new Viewport(map.lineAt(visibleTop - marginTop * mathNoteRenderAheadMargin, QueryType.ByHeight, oracle, 0, 0).from, map.lineAt(visibleBottom + (1 - marginTop) * mathNoteRenderAheadMargin, QueryType.ByHeight, oracle, 0, 0).to);\n        // Keep already-rendered rows until they are five screens away. This\n        // hysteresis prevents a measured nested editor from being replaced by\n        // an estimate at the three-screen preparation boundary.\n        let mathNoteRetainDistance = viewHeight * 5;\n        if (this.viewport && this.viewport.to <= map.length) {\n            if (this.viewport.from < viewport.from) {\n                let retainedTop = map.lineAt(this.viewport.from, QueryType.ByPos, oracle, 0, 0).top;\n                if (retainedTop >= visibleTop - mathNoteRetainDistance)\n                    viewport = new Viewport(this.viewport.from, viewport.to);\n            }\n            if (this.viewport.to > viewport.to) {\n                let retainedBottom = map.lineAt(this.viewport.to, QueryType.ByPos, oracle, 0, 0).bottom;\n                if (retainedBottom <= visibleBottom + mathNoteRetainDistance)\n                    viewport = new Viewport(viewport.from, this.viewport.to);\n            }\n        }`
+      `let viewport = new Viewport(map.lineAt(visibleTop - marginTop * mathNoteRenderAheadMargin, QueryType.ByHeight, oracle, 0, 0).from, map.lineAt(visibleBottom + (1 - marginTop) * mathNoteRenderAheadMargin, QueryType.ByHeight, oracle, 0, 0).to);\n        // Keep recent rows slightly longer on short documents. This\n        // hysteresis prevents a measured nested editor from being replaced by\n        // an estimate at the three-screen preparation boundary.\n        let mathNoteRetainDistance = viewHeight * (map.height <= viewHeight * 15 ? 7 : 5);\n        if (this.viewport && this.viewport.to <= map.length && this.viewport.from <= viewport.to && viewport.from <= this.viewport.to) {\n            if (this.viewport.from < viewport.from) {\n                let retainedTop = map.lineAt(this.viewport.from, QueryType.ByPos, oracle, 0, 0).top;\n                if (retainedTop >= visibleTop - mathNoteRetainDistance)\n                    viewport = new Viewport(this.viewport.from, viewport.to);\n            }\n            if (this.viewport.to > viewport.to) {\n                let retainedBottom = map.lineAt(this.viewport.to, QueryType.ByPos, oracle, 0, 0).bottom;\n                if (retainedBottom <= visibleBottom + mathNoteRetainDistance)\n                    viewport = new Viewport(viewport.from, this.viewport.to);\n            }\n        }`
     ],
     [
       'let viewHeight = Math.min(this.editorHeight, this.pixelViewport.bottom - this.pixelViewport.top);\n                let block = map.lineAt(head, QueryType.ByPos, oracle, 0, 0), topPos;',
@@ -57,15 +96,17 @@ function addCodeMirrorRenderAhead(source: string) {
     ],
     [
       'let { visibleTop, visibleBottom } = this;\n        return (from == 0 || top <= visibleTop',
-      `let { visibleTop, visibleBottom } = this;\n        let viewHeight = Math.max(1, Math.min(this.editorHeight, this.pixelViewport.bottom - this.pixelViewport.top));\n        let mathNoteRenderAheadMargin = Math.max(1000, viewHeight * ${CODEMIRROR_RENDER_AHEAD_SCREENS * 2});\n        let mathNoteMarginTop = 0.5 - Math.max(-0.5, Math.min(0.5, bias / mathNoteRenderAheadMargin / 2));\n        return (from == 0 || top <= visibleTop`
+      `let { visibleTop, visibleBottom } = this;
+        ${readingWindow}
+        return (from == 0 || top <= visibleTop`
     ],
     [
       'top <= visibleTop - Math.max(10 /* VP.MinCoverMargin */, Math.min(-bias, 250 /* VP.MaxCoverMargin */)))',
-      'top <= visibleTop - Math.max(10 /* VP.MinCoverMargin */, mathNoteMarginTop * mathNoteRenderAheadMargin * 0.9))'
+      'top <= visibleTop - Math.max(10 /* VP.MinCoverMargin */, mathNoteMarginTop * mathNoteRenderAheadMargin * 0.72))'
     ],
     [
       'bottom >= visibleBottom + Math.max(10 /* VP.MinCoverMargin */, Math.min(bias, 250 /* VP.MaxCoverMargin */)))',
-      'bottom >= visibleBottom + Math.max(10 /* VP.MinCoverMargin */, (1 - mathNoteMarginTop) * mathNoteRenderAheadMargin * 0.9))'
+      'bottom >= visibleBottom + Math.max(10 /* VP.MinCoverMargin */, (1 - mathNoteMarginTop) * mathNoteRenderAheadMargin * 0.72))'
     ],
     [
       '(top > visibleTop - 2 * 1000 /* VP.Margin */ && bottom < visibleBottom + 2 * 1000 /* VP.Margin */);',
@@ -142,12 +183,22 @@ function stabilizeCodeMirrorTextMetrics(source: string) {
   return patched;
 }
 
+// style-mod rewrites the document stylesheet even when all modules are
+// already installed. Keep its ordering, nonce and reattachment logic intact.
+function skipIdenticalEditorStyles(source: string) {
+  const write = 'this.styleTag.textContent = text';
+  if (!source.includes(write)) throw new Error('Check style-mod stylesheet update after dependency change.');
+  return source.replace(write, 'if (this.styleTag.textContent !== text) ' + write);
+}
+
 function codeMirrorRenderAheadPlugin(): Plugin {
   const isCodeMirrorView = (id: string) => id.split('?')[0].replaceAll('\\', '/').endsWith('/@codemirror/view/dist/index.js');
   return {
     name: 'math-note-codemirror-render-ahead',
     enforce: 'pre',
     transform(code, id) {
+      if (id.split('?')[0].replaceAll('\\', '/').endsWith('/style-mod/src/style-mod.js'))
+        return { code: skipIdenticalEditorStyles(code), map: null };
       if (!isCodeMirrorView(id)) return null;
       return { code: stabilizeCodeMirrorTextMetrics(addCodeMirrorRenderAhead(code)), map: null };
     }
@@ -158,6 +209,10 @@ function codeMirrorRenderAheadEsbuildPlugin() {
   return {
     name: 'math-note-codemirror-render-ahead',
     setup(build: { onLoad: (options: { filter: RegExp }, callback: (args: { path: string }) => Promise<{ contents: string; loader: 'js' }>) => void }) {
+      build.onLoad({ filter: /style-mod[\\/]src[\\/]style-mod\.js$/ }, async args => ({
+        contents: skipIdenticalEditorStyles(await fs.promises.readFile(args.path, 'utf8')),
+        loader: 'js'
+      }));
       build.onLoad({ filter: /@codemirror[\\/]view[\\/]dist[\\/]index\.js$/ }, async args => ({
         contents: stabilizeCodeMirrorTextMetrics(addCodeMirrorRenderAhead(await fs.promises.readFile(args.path, 'utf8'))),
         loader: 'js'

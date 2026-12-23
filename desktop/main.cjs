@@ -9,6 +9,8 @@ const { AUTH_HEADER, createLocalSession, localRequestHeaders } = require('./loca
 
 // Stress runs must not replace the installed app's remembered workspace.
 // Both paths are supplied by the test harness and live in its temporary root.
+const backgroundTest = Boolean(process.env.MATH_NOTE_STRESS_USER_DATA) &&
+  process.env.MATH_NOTE_SHOW_TEST_WINDOW !== '1';
 if (process.env.MATH_NOTE_STRESS_USER_DATA) {
   if (!process.env.MATH_NOTE_WORKSPACE) {
     throw new Error('An isolated desktop profile requires an isolated workspace.');
@@ -16,6 +18,7 @@ if (process.env.MATH_NOTE_STRESS_USER_DATA) {
   const isolatedProfile = path.resolve(process.env.MATH_NOTE_STRESS_USER_DATA);
   fs.mkdirSync(isolatedProfile, { recursive: true });
   app.setPath('userData', isolatedProfile);
+  if (backgroundTest && process.platform === 'darwin') app.setActivationPolicy('accessory');
 }
 
 let mainWindow = null;
@@ -346,12 +349,14 @@ async function createWindow() {
   saveWorkspace(workspace);
   const port = await startServer(workspace);
   mainWindow = new BrowserWindow({
+    ...(backgroundTest ? { show: false, focusable: false, skipTaskbar: true } : {}),
     width: 1280,
     height: 820,
     minWidth: 760,
     minHeight: 520,
     title: 'Math Note Editor',
     webPreferences: {
+      ...(backgroundTest ? { backgroundThrottling: false } : {}),
       contextIsolation: true,
       nodeIntegration: false,
       preload: path.join(__dirname, 'preload.cjs')
@@ -448,6 +453,11 @@ async function requestQuit() {
   try {
     await flushRenderer();
   } catch (error) {
+    if (backgroundTest) {
+      console.error('Desktop test could not flush changes', error);
+      app.exit(1);
+      return;
+    }
     const choice = dialog.showMessageBoxSync(mainWindow, {
       type: 'warning',
       buttons: ['Keep App Open', 'Quit Anyway'],
@@ -467,6 +477,7 @@ async function requestQuit() {
 }
 
 app.whenReady().then(createWindow).catch(error => {
+  if (backgroundTest) { console.error(error); app.exit(1); return; }
   dialog.showErrorBox('Math Note Editor could not start', error instanceof Error ? error.message : String(error));
   app.quit();
 });

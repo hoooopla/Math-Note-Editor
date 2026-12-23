@@ -1,4 +1,4 @@
-# 1.2.2 release checks
+# 1.2.3 release checks
 
 Use temporary workspaces for automated tests. Never point test fixture or reset
 commands at a personal workspace. Browser tests allocate disposable folders;

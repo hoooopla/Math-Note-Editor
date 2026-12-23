@@ -80,6 +80,7 @@ export default function App() {
     const activateTab = useStore(state => state.activateTab);
     const closeStoreTab = useStore(state => state.closeTab);
     const settings = useStore(state => state.settings);
+    const syncInterrupted = useStore(state => state.syncInterrupted);
     const persistenceError = useStore(state => state.persistenceError);
     const recoveredDrafts = useStore(state => state.recoveredDrafts);
     const blocksById = useStore(state => state.blocksById);
@@ -730,6 +731,11 @@ export default function App() {
                 </div>
             </div>
 
+            {syncInterrupted && backendMode === 'server' && !persistenceError && (
+                <div role="status" className="mx-4 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
+                    Live workspace updates are paused. Changes from other windows may be out of date.
+                </div>
+            )}
             {persistenceError && (
                 <div className="mx-4 mt-3 flex items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
                     <span>Changes may not have been saved: {persistenceError}</span>

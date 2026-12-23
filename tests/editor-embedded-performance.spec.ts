@@ -630,7 +630,7 @@ test(`promotes the clicked dormant nested editor while keeping its ancestry edit
         await page.addStyleTag({ content: `:root { --font-sans: "${font}"; }` });
     }
     const mountedBefore = await page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').count();
-    const line = childHost.locator('.cm-line').filter({ hasText: 'alpha beta gamma' });
+    const line = childHost.locator('.cm-line').filter({ hasText: 'gamma' });
     // A fixed x=48 falls on different characters in Palatino and the system
     // serif fallbacks. Click the leading quarter of the actual "b" glyph so
     // the expected native caret is before "beta" on every platform.
@@ -649,7 +649,17 @@ test(`promotes the clicked dormant nested editor while keeping its ancestry edit
         }
         throw new Error('Missing beta text in the dormant editor');
     });
+    // Force reflow between press and focus so a second hit test would
+    // accidentally extend the selection to the left.
+    await line.evaluate(el => {
+        el.closest('.cm-content')!.addEventListener('focus', () => {
+            (el as HTMLElement).style.paddingLeft = '32px';
+        }, { capture: true, once: true });
+    });
     await line.click({ position: point });
+    await page.keyboard.insertText('X');
+    await expect(line).toHaveText('alpha Xbeta gamma');
+    await line.evaluate(el => (el as HTMLElement).style.removeProperty('padding-left'));
 
     const panel = page.locator('[role="tabpanel"][aria-hidden="false"]');
     // Promotion reuses the existing view rather than adding another editor.
@@ -658,8 +668,6 @@ test(`promotes the clicked dormant nested editor while keeping its ancestry edit
     await expect(parentHost).toHaveAttribute('data-editor-activated', 'true');
     await expect(childHost.locator('[data-editor-wants-focus="true"]')).toBeVisible();
     const focusedEditor = childHost.locator('.cm-content:focus');
-    await expect(focusedEditor).toContainText('alpha beta gamma');
-    await page.keyboard.insertText('X');
     await expect(focusedEditor).toContainText('alpha Xbeta gamma');
 });
 }
@@ -725,7 +733,7 @@ test('maps a warm formatted click through the existing CodeMirror view', async (
     await page.keyboard.insertText('X');
     await page.keyboard.press('Tab');
     await expect.poll(async () => (await (await page.request.get(`/api/blocks/${target.id}`)).json()).content)
-        .toBe('prefix **Xbold** suffix');
+        .toBe('  prefix **Xbold** suffix');
 });
 
 test('preserves a drag selection that begins in a dormant embedded editor', async ({ page }) => {
@@ -1086,4 +1094,210 @@ test('preserves an intentional upward scroll while several open embeds finish lo
     const finalDistanceFromBottom = await panel.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop);
     expect(finalDistanceFromBottom).toBeGreaterThan(80);
     expect(await panel.evaluate(element => element.scrollTop)).toBeGreaterThanOrEqual(requestedScrollTop - 2);
+});
+
+test('idle preparation reserves a distant nested body without mounting it or moving the reader', async ({ page, request }) => {
+    const create = async (label: string, content: string) =>
+        (await request.post('/api/blocks', { data: { title: label, label, content } })).json();
+    const leaf = await create('measured/child/leaf', Array.from({ length: 120 }, (_, i) =>
+        'Row ' + i + ' with $x^2$').join('\n'));
+    const child = await create('measured/child', '# Child\n[[/leaf∨]]');
+    const root = await create('measured', 'Reading anchor\n' + 'Spacer\n'.repeat(300) + '[[/child∨]]\nEnd');
+    await openEditor(page);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(root.title);
+    await search.press('Enter');
+    const panel = page.locator('#block-tab-panel-' + root.id);
+    const anchor = panel.locator('.cm-line').first();
+    await expect(anchor).toContainText('Reading anchor');
+    const y = await anchor.evaluate(el => el.getBoundingClientRect().top);
+    const height = await panel.evaluate(p => p.scrollHeight);
+    await expect.poll(() => panel.evaluate(p => p.scrollHeight), { timeout: 10_000 }).toBeGreaterThan(height + 2400);
+    await expect(panel.getByTestId('embedded-editor-host-' + child.id)).toHaveCount(0);
+    expect(Math.abs(await anchor.evaluate(el => el.getBoundingClientRect().top) - y)).toBeLessThan(2);
+    // Mounting more editors with the same theme must neither grow nor
+    // replace CodeMirror's shared stylesheet (a document-wide restyle).
+    const sheet = await page.evaluateHandle(() => {
+        const styles = Array.from(document.head.querySelectorAll('style'))
+            .filter(s => s.textContent?.includes('.cm-editor') && s.textContent.includes('.cm-scroller'));
+        return styles.map(style => style.firstChild);
+    });
+    expect(await sheet.evaluate(nodes => nodes.length)).toBeGreaterThan(0);
+    await panel.evaluate(p => { p.scrollTop = p.scrollHeight; });
+    const liveLeaf = panel.getByTestId('embedded-editor-host-' + leaf.id).locator('.cm-content');
+    const last = liveLeaf.locator('.cm-line').filter({ hasText: 'Row 119' });
+    await expect(last).toBeInViewport();
+    await expect(last.locator('.katex')).toBeVisible();
+    // A rapid reversal discards the old views. The next mount must expose
+    // an editable line, even if there was a cached snapshot along the way.
+    await panel.evaluate(p => { p.scrollTop = 0; });
+    await expect(panel.getByTestId('embedded-editor-host-' + leaf.id)).toHaveCount(0);
+    await panel.evaluate(p => { p.scrollTop = p.scrollHeight; });
+    await expect(last).toBeInViewport();
+    expect(await sheet.evaluate(nodes => nodes.every(node => node?.isConnected))).toBe(true);
+    await sheet.dispose();
+    await last.click({ position: { x: 10, y: 10 } });
+    await page.keyboard.insertText('Z');
+    await expect(liveLeaf).toBeFocused();
+    await expect(liveLeaf.locator('.cm-line').last()).toContainText('Z');
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(last).toContainText('Row 119');
+    await expect(last).not.toContainText('Z');
+});
+
+test('reuses a measured tab on return and remeasures a hidden resize only after activation', async ({ page, request }) => {
+    const title = 'Returning to a measured tab';
+    const root = await (await request.post('/api/blocks', { data: {
+        title, label: 'measured-return', content: 'Reading marker\n' + 'Plain line\n'.repeat(300) +
+            'Distant $\\dfrac{a}{\\dfrac{b}{c}}$\n'.repeat(100)
+    } })).json();
+    await openEditor(page);
+    const first = page.getByRole('tab', { name: /Welcome to Math Note/ });
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(title);
+    await search.press('Enter');
+    const tab = page.getByRole('tab', { name: title });
+    const panel = page.locator('#block-tab-panel-' + root.id);
+    await expect(panel.locator('.cm-line').first()).toContainText('Reading marker');
+    // The detached measurement rows are removed before the observer runs.
+    // Count the first row in each pass, ignoring probes for the other tab.
+    const passes = await page.evaluateHandle(() => {
+        const result = { count: 0 };
+        new MutationObserver(records => {
+            for (const record of records) {
+                if (record.removedNodes[0]?.textContent === 'Reading marker' &&
+                    records.some(other => other.target instanceof HTMLElement && other.target.inert &&
+                        other.removedNodes[0] === record.target)) result.count++;
+            }
+        }).observe(document.body, { childList: true, subtree: true });
+        return result;
+    });
+    const count = () => passes.evaluate(data => data.count);
+    const initial = await panel.evaluate(p => p.scrollHeight);
+    await expect.poll(count).toBe(1);
+    await expect.poll(() => panel.evaluate(p => p.scrollHeight)).toBeGreaterThan(initial + 1000);
+    await first.click();
+    await tab.click();
+    await expect(panel).toHaveAttribute('aria-hidden', 'false');
+    await page.waitForTimeout(2300); // A cold activation would measure after 1700 ms.
+    expect(await count()).toBe(1);
+    await first.click();
+    await page.setViewportSize({ width: 720, height: 700 });
+    await page.waitForTimeout(900);
+    expect(await count()).toBe(1);
+    await tab.click();
+    await expect.poll(count).toBeGreaterThan(1);
+    await expect(panel.locator('.cm-line').first()).toBeInViewport();
+});
+
+test('preparing an offscreen embed above a direct jump preserves the reading line', async ({ page, request }) => {
+    const create = async (label: string, content: string) =>
+        (await request.post('/api/blocks', { data: { title: label, label, content } })).json();
+    await create('jump-geometry/child', 'Long line with $x^2$.\n'.repeat(180));
+    const root = await create('jump-geometry', 'Before\n'.repeat(260) + '[[/child∨]]\n' +
+        Array.from({ length: 650 }, (_, i) => 'Passage ' + i).join('\n'));
+    await openEditor(page);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(root.title);
+    await search.press('Enter');
+    const panel = page.locator('#block-tab-panel-' + root.id);
+    await expect(panel.locator('.cm-line').first()).toContainText('Before');
+    await panel.evaluate(p => { p.scrollTop = p.scrollHeight * 0.7; });
+    await expect.poll(async () => panel.evaluate(p => {
+        const bounds = p.getBoundingClientRect();
+        return document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + 120)
+            ?.closest('.cm-line')?.textContent;
+    })).toMatch(/^Passage /);
+    const initial = await panel.evaluate(p => {
+        const bounds = p.getBoundingClientRect();
+        const line = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + 120)!.closest('.cm-line')!;
+        return { text: line.textContent!, top: line.getBoundingClientRect().top, height: p.scrollHeight };
+    });
+    await expect.poll(() => panel.evaluate(p => p.scrollHeight), { timeout: 10_000 }).toBeGreaterThan(initial.height + 3600);
+    const readingLine = panel.getByText(initial.text, { exact: true });
+    await expect(readingLine).toBeInViewport();
+    await expect.poll(async () => Math.abs((await readingLine.boundingBox())!.y - initial.top)).toBeLessThan(2);
+});
+
+test('editing a shared child invalidates its distant parent estimate and keeps the caret', async ({ page, request }) => {
+    const create = async (label: string, content: string) =>
+        (await request.post('/api/blocks', { data: { title: label, label, content } })).json();
+    const child = await create('shared-geometry/child', 'Edit here');
+    await create('shared-geometry/branch', 'Leaf\n[[../child∨]]\n' + 'Fixed\n'.repeat(140));
+    const root = await create('shared-geometry', '[[/child∨]]\n' + 'Spacer\n'.repeat(320) + '[[/branch∨]]');
+    await openEditor(page);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(root.title);
+    await search.press('Enter');
+    const panel = page.locator('#block-tab-panel-' + root.id);
+    const host = panel.getByTestId('embedded-editor-host-' + child.id);
+    const height = () => panel.evaluate(p => p.scrollHeight);
+    await expect(host).toContainText('Edit here');
+    const cold = await height();
+    await expect.poll(height, { timeout: 10_000 }).toBeGreaterThan(cold + 2600);
+    const before = await height();
+    await host.getByText('Edit here', { exact: true }).click();
+    await page.keyboard.press('ControlOrMeta+Home');
+    await page.keyboard.insertText('Inserted\n'.repeat(45));
+    // The visible copy and its still-unmounted parent each gain 45 lines.
+    await expect.poll(height, { timeout: 10_000 }).toBeGreaterThan(before + 1800);
+    await expect(host.locator('.cm-content')).toBeFocused();
+    await page.keyboard.press('ControlOrMeta+z');
+    await expect(host).not.toContainText('Inserted');
+    await expect.poll(height, { timeout: 10_000 }).toBeLessThan(before + 100);
+});
+
+test('idle measurement preserves an open explanation on a line-leading formula', async ({ page, request }) => {
+    const title = 'Reading with an explanation';
+    const content = '$a \\tooltip{=}{Visible reason} b$\n' + 'Spacer\n'.repeat(320) +
+        'Distant $\\dfrac{a}{\\dfrac{b}{c}}$\n'.repeat(100);
+    const root = await (await request.post('/api/blocks', { data: { title, label: title, content } })).json();
+    await openEditor(page);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(title);
+    await search.press('Enter');
+    const panel = page.locator('#block-tab-panel-' + root.id);
+    await page.getByLabel('Open settings').click();
+    await page.keyboard.press('Escape');
+    const trigger = panel.locator('.cm-math-explanation-trigger').first();
+    await expect(trigger).toBeVisible();
+    const before = await panel.evaluate(p => p.scrollHeight);
+    await trigger.click();
+    const card = page.locator('.math-explanation-popover');
+    await expect(card).toContainText('Visible reason');
+    // Wait for real offscreen measurements instead of a timer.
+    await expect.poll(() => panel.evaluate(p => p.scrollHeight), { timeout: 10_000 }).toBeGreaterThan(before + 1500);
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await expect(card).toBeVisible();
+    await trigger.click();
+    await expect(card).toHaveCount(0);
+});
+
+test('idle measurement accounts for tall inline formulas without changing prose or caret', async ({ page, request }) => {
+    const title = 'Tall fraction reading';
+    const content = 'Reading anchor\n' + 'Prose\n'.repeat(320) +
+        Array.from({ length: 100 }, (_, i) => 'Line ' + i + ' with $\\dfrac{a}{\\dfrac{b}{c}}$').join('\n');
+    const root = await (await request.post('/api/blocks', { data: { title, label: title, content } })).json();
+    await openEditor(page);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(title);
+    await search.press('Enter');
+    const panel = page.locator('#block-tab-panel-' + root.id);
+    const editor = panel.locator('.cm-content').first();
+    await expect(editor).toContainText('Reading anchor');
+    await editor.focus();
+    await page.keyboard.press('ControlOrMeta+Home');
+    const initial = await panel.evaluate(p => p.scrollHeight);
+    await expect.poll(() => panel.evaluate(p => p.scrollHeight), { timeout: 10000 }).toBeGreaterThan(initial + 1500);
+    await expect(panel.locator('.katex')).toHaveCount(0);
+    await page.keyboard.insertText('X');
+    await expect(editor).toContainText('XReading anchor');
+    await page.keyboard.press('ControlOrMeta+End');
+    await expect(editor.getByText('Line 99 with', { exact: false }).last()).toBeInViewport();
 });

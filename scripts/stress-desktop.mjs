@@ -88,10 +88,20 @@ try {
     };
     const metrics = { kind, bytes: Buffer.byteLength(content) };
     report.cases.push(metrics);
-    await desktop.evaluate(({ clipboard }, value) => clipboard.writeText(value), content);
+    const nativePaste = env.MATH_NOTE_SHOW_TEST_WINDOW === '1';
+    if (nativePaste) await desktop.evaluate(({ clipboard }, value) => clipboard.writeText(value), content);
     await editor.focus();
     const pasteStart = Date.now();
-    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V');
+    if (nativePaste) {
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V');
+    } else {
+      // Exercise the editor's paste handler without touching the user's clipboard.
+      await editor.evaluate((node, value) => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', value);
+        node.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+      }, content);
+    }
     await editor.evaluate(element => element.blur());
     await poll(() => savedEquals(content));
     metrics.pasteAndSaveMs = Date.now() - pasteStart;

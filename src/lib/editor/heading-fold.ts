@@ -1,4 +1,4 @@
-import { markdownLanguage } from '@codemirror/lang-markdown';
+import { noteMarkdownParser } from "./math-markdown-extension";
 import { EditorState } from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view';
 import { codeFolding, foldEffect, foldService, foldedRanges, syntaxTree, unfoldEffect } from '@codemirror/language';
@@ -7,9 +7,9 @@ const headingName = /^ATXHeading([1-6])$/;
 
 function headingFoldRange(state: EditorState, lineStart: number, lineEnd: number) {
     const headings: { from: number; level: number }[] = [];
-    markdownLanguage.parser.parse(state.doc.toString()).iterate({ enter(node) {
+    noteMarkdownParser.parse(state.doc.toString()).iterate({ enter(node) {
         const match = headingName.exec(node.name);
-        if (match) headings.push({ from: node.from, level: Number(match[1]) });
+        if (match) headings.push({ from: state.doc.lineAt(node.from).from, level: Number(match[1]) });
     } });
     const index = headings.findIndex(heading => heading.from === lineStart);
     if (index < 0) return null;
@@ -32,6 +32,42 @@ function isFolded(state: EditorState, from: number) {
     let found = false;
     foldedRanges(state).between(from, from + 1, start => { if (start === from) found = true; });
     return found;
+}
+
+function toggleHeading(view: EditorView, from: number) {
+    const line = view.state.doc.lineAt(from);
+    if (!/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line.text)) return false;
+    const range = headingFoldRange(view.state, line.from, line.to);
+    if (!range) return false;
+    view.dispatch({ effects: (isFolded(view.state, range.from) ? unfoldEffect : foldEffect).of(range) });
+    return true;
+}
+
+export function toggleCurrentHeading(view: EditorView) {
+    const selection = view.state.selection.main;
+    return selection.empty && toggleHeading(view, selection.head);
+}
+
+export function enterFoldedHeading(view: EditorView) {
+    const { state } = view;
+    const selection = state.selection.main;
+    if (state.readOnly || !selection.empty) return false;
+    const line = state.doc.lineAt(selection.head);
+    const marker = /^ {0,3}#{1,6}(?:[ \t]+|$)/.exec(line.text);
+    if (!marker || !isFolded(state, line.to)) return false;
+    const before = selection.head < line.to && selection.head <= line.from + marker[0].length;
+    if (!before) {
+        // Unfold at the old offsets before inserting a newline at the fold boundary.
+        const effects: ReturnType<typeof unfoldEffect.of>[] = [];
+        foldedRanges(state).between(line.to, line.to + 1, (from, to) => {
+            if (from === line.to) effects.push(unfoldEffect.of({ from, to }));
+        });
+        view.dispatch({ effects });
+    }
+    const at = before ? line.from : selection.head;
+    view.dispatch({ changes: { from: at, insert: "\n" },
+        selection: { anchor: selection.head + 1 }, scrollIntoView: true, userEvent: "input.type" });
+    return true;
 }
 
 class HeadingFoldWidget extends WidgetType {
@@ -60,10 +96,7 @@ class HeadingFoldWidget extends WidgetType {
         button.addEventListener('click', event => {
             event.preventDefault();
             event.stopPropagation();
-            const line = view.state.doc.lineAt(Math.min(this.lineFrom, view.state.doc.length));
-            const range = headingFoldRange(view.state, line.from, line.to);
-            if (!range) return;
-            view.dispatch({ effects: (isFolded(view.state, range.from) ? unfoldEffect : foldEffect).of(range) });
+            toggleHeading(view, Math.min(this.lineFrom, view.state.doc.length));
         });
         return button;
     }

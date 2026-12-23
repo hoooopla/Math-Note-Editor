@@ -1,3 +1,4 @@
+import { hostSourceKey } from "../lib/editor/embed-position";
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { EditorView } from '@codemirror/view';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -87,7 +88,7 @@ function visibleEditors(): { view: EditorView; tabId?: string; blockId: string |
         const id = explanation ? null : store.blockIdByLabel[label] || null;
         const panelId = host.closest<HTMLElement>('[id^="block-tab-panel-"]')?.id;
         const tabId = panelId?.slice('block-tab-panel-'.length) || store.activeTab || undefined;
-        const occurrenceKey = host.closest<HTMLElement>('.cm-embedded-block-wrapper[data-embed-part="body"]')?.dataset.widgetOccurrenceKey;
+        const occurrenceKey = hostSourceKey(host.closest<HTMLElement>('[data-occurrence-key]'));
         result.push({ view, tabId, blockId: id, title: explanation ? 'Open explanation' : store.blocksById[id || '']?.title || label || 'Current view', occurrenceKey });
     }
     return result;

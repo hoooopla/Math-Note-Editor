@@ -1,5 +1,5 @@
 import { resolveEmbeddedLabel } from "./embedded-link-syntax";
-import { markdownLanguage } from '@codemirror/lang-markdown';
+import { noteMarkdownParser } from "./editor/math-markdown-extension";
 import { BlockData } from '../store';
 import { parseEmbeddedLinks } from './embedded-link-syntax';
 
@@ -20,7 +20,7 @@ function sourceEvents(id: string, content: string): OutlineEvent[] {
         return cached.events;
     }
     const events: OutlineEvent[] = [];
-    markdownLanguage.parser.parse(content).iterate({ enter(node) {
+    noteMarkdownParser.parse(content).iterate({ enter(node) {
         const match = /^ATXHeading([1-6])$/.exec(node.name);
         if (!match) return;
         const title = content.slice(node.from, node.to).replace(/^\s{0,3}#{1,6}[ \t]*/, '').replace(/[ \t]+#+[ \t]*$/, '').trim();

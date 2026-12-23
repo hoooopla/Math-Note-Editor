@@ -4832,7 +4832,7 @@ test('indents selected display-math lines with Tab and outdents with Shift+Tab',
     await page.keyboard.up('Shift');
     await page.keyboard.press('Tab');
 
-    await expect.poll(() => editor.evaluate(element => element.textContent)).toContain('  first  second');
+    await expect.poll(() => editor.evaluate(element => element.textContent)).toContain('    first    second');
 
     await page.keyboard.press('Shift+Tab');
     await expect.poll(() => editor.evaluate(element => element.textContent)).toContain('firstsecond');

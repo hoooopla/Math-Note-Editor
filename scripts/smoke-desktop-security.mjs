@@ -44,6 +44,13 @@ try {
   assert.equal(await desktop.evaluate(({ app }) => app.getVersion()), version);
   if (executablePath) assert.equal(await desktop.evaluate(({ app }) => app.isPackaged), true);
   const page = await desktop.firstWindow();
+  if (env.MATH_NOTE_SHOW_TEST_WINDOW !== '1') {
+    assert.deepEqual(await desktop.evaluate(({ BrowserWindow }) => {
+      const [win] = BrowserWindow.getAllWindows();
+      return [win.isVisible(), win.isFocused(), process.platform === 'linux' ? undefined : win.isFocusable(),
+        win.webContents.getBackgroundThrottling()];
+    }), [false, false, process.platform === 'linux' ? undefined : false, false]);
+  }
   checkpoint('workspace checks');
   await desktop.evaluate(({ session }) => {
     globalThis.securityRequestDiagnostics = [];

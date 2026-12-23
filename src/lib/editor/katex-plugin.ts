@@ -188,6 +188,7 @@ export function parseRanges(doc: string, autoClosingDollars: ReadonlySet<number>
     const markdownLinkRegex = /\[([^\]\n]+)\]\((https?:\/\/[^\s)\]">]+)\)/g;
     let match;
     while ((match = markdownLinkRegex.exec(doc)) !== null) {
+        if (rangeAt(blockMathRanges, match.index) || mathRangeAt(match.index)) continue;
         const labelFrom = match.index + 1;
         const labelTo = labelFrom + match[1].length;
         ranges.push({
@@ -258,7 +259,7 @@ export function parseRanges(doc: string, autoClosingDollars: ReadonlySet<number>
         }
     }
 
-    const listRegex = /^[ \t]*(\*)(?=\s)/gm;
+    const listRegex = /^[ \t]*([*+-])(?=[ \t])/gm;
     while ((match = listRegex.exec(doc)) !== null) {
         const start = match.index + match[0].length - 1;
         const end = start + 1;
@@ -267,7 +268,7 @@ export function parseRanges(doc: string, autoClosingDollars: ReadonlySet<number>
             ranges.push({
                 from: start,
                 to: end,
-                text: "*",
+                text: match[1],
                 type: "list"
             });
         }
@@ -394,17 +395,21 @@ const MAX_INITIAL_RANGE_CACHE_CHARS = 1_000_000;
 function initialParsedRanges(state: EditorState): ParsedRange[] {
     const text = state.doc.toString();
     const closers = state.field(autoClosingDollarField);
-    if (closers.size || text.length < 1000 || text.length > 500_000) return parseRanges(text, closers);
+    return closers.size ? parseRanges(text, closers) : cachedParsedRanges(text);
+}
+
+export function cachedParsedRanges(text: string): ParsedRange[] {
+    if (text.length > 500_000) return parseRanges(text);
     const cached = initialRangeCache.get(text);
     if (cached) {
         initialRangeCache.delete(text);
         initialRangeCache.set(text, cached);
         return cached.map(range => ({ ...range }));
     }
-    const ranges = parseRanges(text, closers);
+    const ranges = parseRanges(text);
     initialRangeCache.set(text, ranges);
     initialRangeCacheChars += text.length;
-    while (initialRangeCache.size > 8 || initialRangeCacheChars > MAX_INITIAL_RANGE_CACHE_CHARS) {
+    while (initialRangeCache.size > 128 || initialRangeCacheChars > MAX_INITIAL_RANGE_CACHE_CHARS) {
         const oldest = initialRangeCache.keys().next().value!;
         initialRangeCacheChars -= oldest.length;
         initialRangeCache.delete(oldest);
@@ -435,6 +440,13 @@ function blockMathHeightKey(text: string, macros: Record<string, string>) {
 }
 
 function estimatedBlockMathHeight(text: string) {
+    // Source line breaks in a commutative diagram usually separate
+    // commands. Only TeX row separators imply another row of nodes.
+    const diagram = parseTikzMath(text);
+    if (diagram?.environment === 'tikzcd') {
+        const breaks = diagram.body.match(/\\\\/g)?.length ?? 0;
+        return Math.min(480, 48 + 72 * breaks);
+    }
     // Most display formulas occupy one KaTeX row. Aligned/cases/matrix source
     // exposes its extra rows through LaTeX line breaks, which gives CodeMirror
     // a substantially better first-pass estimate than its normal text line.
@@ -475,18 +487,18 @@ let renderedKatexCacheChars = 0;
 
 function renderExplainedKatex(text: string, dom: HTMLElement, displayMode: boolean, macros: Record<string, string>,
     throwOnError = true, recoveryId?: string) {
-    const prepared = prepareExplainedMath(text);
     // Explanation markers have per-render identities. Reuse only ordinary
     // successful KaTeX output, with macros and display style in its key.
-    const cacheKey = throwOnError && !recoveryId && !prepared.explanations.length
+    const cacheKey = throwOnError && !recoveryId
         ? JSON.stringify([text, displayMode, macros]) : null;
     const cached = cacheKey === null ? undefined : renderedKatexCache.get(cacheKey);
     if (cached !== undefined) {
         renderedKatexCache.delete(cacheKey!);
         renderedKatexCache.set(cacheKey!, cached);
         dom.innerHTML = cached;
-        return prepared;
+        return { tex: text, explanations: [] };
     }
+    const prepared = prepareExplainedMath(text);
     const allowed = new Set(prepared.explanations.map(item => item.id));
     katex.render(prepared.tex, dom, {
         displayMode,
@@ -503,8 +515,9 @@ function renderExplainedKatex(text: string, dom: HTMLElement, displayMode: boole
         },
         strict: code => code === 'htmlExtension' ? 'ignore' : 'warn'
     });
-    if (cacheKey !== null && dom.innerHTML.length < 128_000) {
+    if (cacheKey !== null && !prepared.explanations.length) {
         const html = dom.innerHTML;
+        if (html.length >= 128_000) return prepared;
         renderedKatexCache.set(cacheKey, html);
         renderedKatexCacheChars += cacheKey.length + html.length;
         while (renderedKatexCache.size > 256 || renderedKatexCacheChars > 2_000_000) {
@@ -514,6 +527,46 @@ function renderExplainedKatex(text: string, dom: HTMLElement, displayMode: boole
         }
     }
     return prepared;
+}
+
+// Measurements use the same trust policy, macros and markup as live math.
+// Do not start a TeX engine or show errors for speculative layout work.
+export function prepareMathElement(text: string, display: boolean, macros: Record<string, string>) {
+    const node = document.createElement(display ? "div" : "span");
+    node.className = display ? "cm-math-block cm-math-rendered border border-transparent" : "cm-math-inline";
+    const knownHeight = display ? blockMathHeights.get(blockMathHeightKey(text, macros)) : undefined;
+    if (knownHeight !== undefined) {
+        node.style.height = knownHeight + "px";
+        return node;
+    }
+    try {
+        if (!isTikzMath(text)) {
+            renderExplainedKatex(text, node, display, macros);
+            return node;
+        }
+    } catch { /* The live editor owns error recovery. */ }
+    if (display) node.style.height = estimatedBlockMathHeight(text) + "px";
+    else node.textContent = text;
+    return node;
+}
+
+export function cacheDisplayMeasurement(text: string, macros: Record<string, string>, node: HTMLElement) {
+    const key = blockMathHeightKey(text, macros);
+    if (node.style.height || blockMathHeights.has(key)) return;
+    rememberBlockMathHeight(key, node.getBoundingClientRect().height);
+}
+
+export function refreshMeasuredMath() { return refreshBlockMathHeights.of(undefined); }
+export function resetDisplayMeasurements() { blockMathHeights.clear(); }
+
+if (typeof window !== "undefined") {
+    window.addEventListener("math-note-workspace-reset", () => {
+        initialRangeCache.clear();
+        initialRangeCacheChars = 0;
+        blockMathHeights.clear();
+        renderedKatexCache.clear();
+        renderedKatexCacheChars = 0;
+    });
 }
 
 function katexPositionMatchesSource(source: string) {
@@ -611,6 +664,9 @@ function renderRecoveredKatex(text: string, dom: HTMLElement, displayMode: boole
     return best;
 }
 
+// Several displays can settle in the same frame. One refresh rebuilds
+// every block decoration in the view, so coalesce their notifications.
+const pendingMathRefresh = new WeakSet<EditorView>();
 class MathWidget extends WidgetType {
     readonly heightEstimate: number;
 
@@ -635,7 +691,7 @@ class MathWidget extends WidgetType {
                this.isQuoted === other.isQuoted &&
                this.isReadOnly === other.isReadOnly &&
                this.heightEstimate === other.heightEstimate &&
-               JSON.stringify(this.macros) === JSON.stringify(other.macros);
+               (this.macros === other.macros || JSON.stringify(this.macros) === JSON.stringify(other.macros));
     }
 
     get estimatedHeight() {
@@ -749,14 +805,19 @@ class MathWidget extends WidgetType {
         if (this.isBlock && isTikzMath(this.text)) {
             span.textContent = 'Rendering diagram…';
             span.classList.add('cm-tikzcd-loading');
+            span.style.minHeight = this.heightEstimate + 'px';
+            const finish = () => {
+                span.style.removeProperty('min-height');
+                span.classList.remove('cm-tikzcd-loading');
+            };
             void renderTikzDiagram(this.text, this.macros).then(src => {
                 if (!span.isConnected) return;
-                const image = tikzImage(src, this.text);
+                const image = tikzImage(src, this.text, false, finish);
+                image.addEventListener('error', finish, { once: true });
                 span.replaceChildren(image);
-                span.classList.remove('cm-tikzcd-loading');
             }).catch(error => {
                 if (!span.isConnected) return;
-                span.classList.remove('cm-tikzcd-loading');
+                finish();
                 renderMathError(span, mathRenderDiagnostic(error, this.text, 'tikz'), true,
                     !this.isReadOnly && !this.isLinked, focusErrorSource);
             });
@@ -843,16 +904,17 @@ class MathWidget extends WidgetType {
             requestAnimationFrame(() => {
                 if (!span.isConnected) return;
                 const measure = () => {
+                    if (span.classList.contains('cm-tikzcd-loading')) return;
                     const height = span.getBoundingClientRect().height;
                     const previousHeight = blockMathHeights.get(key);
                     rememberBlockMathHeight(key, height);
                     const measuredHeight = Math.ceil(height);
                     if ((previousHeight ?? this.heightEstimate) === measuredHeight) return;
-                    if ((span as any).__mathRefreshQueued) return;
-                    (span as any).__mathRefreshQueued = true;
+                    if (pendingMathRefresh.has(view)) return;
+                    pendingMathRefresh.add(view);
                     requestAnimationFrame(() => {
-                        (span as any).__mathRefreshQueued = false;
-                        if (span.isConnected && !(view as any).destroyed) {
+                        pendingMathRefresh.delete(view);
+                        if (view.dom.isConnected && !(view as any).destroyed) {
                             view.dispatch({ effects: refreshBlockMathHeights.of(undefined) });
                         }
                     });
@@ -986,10 +1048,12 @@ class BlockMathEditingPreviewWidget extends WidgetType {
 
 
 class ListWidget extends WidgetType {
-    eq() { return true; }
+    constructor(readonly level: number) { super(); }
+    eq(other: ListWidget) { return this.level === other.level; }
     toDOM() {
         const span = document.createElement("span");
-        span.className = "text-accent mx-2 rounded-full w-1.5 h-1.5 bg-accent inline-block transform -translate-y-[2px]";
+        span.className = "cm-list-dot";
+        span.dataset.level = String(this.level);
         return span;
     }
     ignoreEvent() { return true; }
@@ -1101,6 +1165,15 @@ function buildBlockMathDecorations(state: EditorState) {
     return decorationSet(decos);
 }
 
+// Moving the caret through prose (or within one formula) leaves display
+// widgets intact. Inclusive endpoints match buildBlockMathDecorations.
+function displaySelectionChanged(before: EditorState, after: EditorState) {
+    if (after.readOnly || after.field(editorFocusField) === false || before.selection.eq(after.selection)) return false;
+    const a = before.selection.main, b = after.selection.main;
+    return after.field(parsedRangesField).some(r => r.type === "blockMath" &&
+        (a.from <= r.to && a.to >= r.from) !== (b.from <= r.to && b.to >= r.from));
+}
+
 export const blockMathDecorationField = StateField.define<DecorationSet>({
     create: buildBlockMathDecorations,
     update(value, transaction) {
@@ -1108,7 +1181,7 @@ export const blockMathDecorationField = StateField.define<DecorationSet>({
         const after = transaction.state;
         if (!transaction.effects.some(effect => effect.is(refreshBlockMathHeights)) &&
             before.field(parsedRangesField) === after.field(parsedRangesField) &&
-            before.selection.eq(after.selection) &&
+            !displaySelectionChanged(before, after) &&
             before.field(editorFocusField) === after.field(editorFocusField) &&
             before.field(findHighlightField, false) === after.field(findHighlightField, false) &&
             before.readOnly === after.readOnly &&
@@ -1124,6 +1197,7 @@ function buildLiveDecorations(view: EditorView) {
     const macros = state.facet(livePreviewMacros);
     const isFocused = state.field(editorFocusField, false);
     const ranges = state.field(parsedRangesField);
+    const contexts = ranges.filter(range => range.type === "link" || range.type === "quote");
     
     const selection = state.selection.main;
     const decos: DecorationEntry[] = [];
@@ -1181,7 +1255,7 @@ function buildLiveDecorations(view: EditorView) {
                 decos.push({from: r.to - 1, to: r.to, deco: Decoration.replace({})});
             } else if (r.type === "list") {
                 decos.push({from: r.from, to: r.to, deco: Decoration.replace({
-                    widget: new ListWidget()
+                    widget: new ListWidget(Math.floor((r.from - state.doc.lineAt(r.from).from) / 2) % 3)
                 })});
             } else if (r.type === "quote") {
                 decos.push({from: r.from, to: r.from + 2, deco: Decoration.replace({})});
@@ -1203,10 +1277,10 @@ function buildLiveDecorations(view: EditorView) {
                 decos.push({ from: r.from, to: r.from + 1, deco: Decoration.mark({ class: "cm-math-delimiter" }) });
                 decos.push({ from: r.to - 1, to: r.to, deco: Decoration.mark({ class: "cm-math-delimiter" }) });
             } else {
-                const isLinked = r.type === "inlineMath" && ranges.some(candidate =>
+                const isLinked = r.type === "inlineMath" && contexts.some(candidate =>
                     candidate.type === "link" && candidate.labelFrom! <= r.from && candidate.labelTo! >= r.to
                 );
-                const isQuoted = r.type === "inlineMath" && ranges.some(candidate =>
+                const isQuoted = r.type === "inlineMath" && contexts.some(candidate =>
                     candidate.type === "quote" && candidate.from <= r.from && candidate.to >= r.to
                 );
                 decos.push({from: r.from, to: r.to, deco: Decoration.replace({

@@ -1,3 +1,4 @@
+import { parsedRangesField } from "./katex-plugin";
 import { ViewPlugin, DecorationSet, EditorView, ViewUpdate, Decoration } from "@codemirror/view";
 import { RangeSetBuilder } from "@codemirror/state";
 
@@ -14,7 +15,12 @@ function buildUrlDecorations(view: EditorView) {
     // Match raw urls
     const urlRegex = /https?:\/\/[^\s)\]">]+/g;
     let match;
+    const ranges = view.state.field(parsedRangesField, false) ?? [];
+    let index = 0;
     while ((match = urlRegex.exec(doc)) !== null) {
+        while (index < ranges.length && (ranges[index].to <= match.index ||
+            (ranges[index].type !== "blockMath" && ranges[index].type !== "inlineMath"))) index++;
+        if (index < ranges.length && ranges[index].from <= match.index) continue;
         if (markdownLinkRanges.some(range => match!.index >= range.from && match!.index < range.to)) continue;
         decos.push({
             from: match.index,

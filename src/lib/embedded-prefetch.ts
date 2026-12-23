@@ -5,7 +5,7 @@ export const EMBEDDED_PREFETCH_MAX_DEPTH = 3;
 export const EMBEDDED_PREFETCH_MAX_BLOCKS = 40;
 export const EMBEDDED_PREFETCH_AHEAD_SCREENS = 4;
 // A small repeated graph is cheap to keep ready. Large graphs load nearby
-// editors first; the outline and search request deeper source on demand.
+// editors first, then walk the rest of the active tree after startup.
 export const EMBEDDED_PREFETCH_EAGER_UNIQUE_LIMIT = 5;
 export const EMBEDDED_PREFETCH_EAGER_ROOT_LIMIT = 12;
 
@@ -17,7 +17,9 @@ type QueuedPrefetch = {
 };
 
 interface EmbeddedPrefetchState {
-    blocksById: Record<string, { content?: string }>;
+    blocksById: Record<string, { content?: string; label?: string }>;
+    activeTab?: string | null;
+    backendMode?: string;
     blockIdByLabel: Record<string, string>;
     blockLoadErrors: Record<string, string>;
     openTabs: string[];
@@ -44,7 +46,9 @@ let workspaceGeneration = 0;
 let enqueueOrder = 0;
 
 function drainQueue() {
-    while (inFlight.size < EMBEDDED_PREFETCH_MAX_CONCURRENCY) {
+    const constrained = currentState().backendMode === "google" ||
+        (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches);
+    while (inFlight.size < (constrained ? 2 : EMBEDDED_PREFETCH_MAX_CONCURRENCY)) {
         const next = Array.from(queue.entries()).sort((a, b) =>
             a[1].priority - b[1].priority || a[1].order - b[1].order
         )[0];
@@ -73,8 +77,6 @@ export function scheduleEmbeddedBlockPrefetch(
     const existing = pendingPromises.get(taskKey);
     if (existing) {
         const queued = queue.get(taskKey);
-        // A host entering the three-page render-ahead window must jump ahead
-        // of speculative recursive work that happened to discover it first.
         if (queued && priority === "viewport") queued.priority = 0;
         return existing;
     }
@@ -113,6 +115,7 @@ interface PrefetchContext {
 function enqueueOpenDescendants(content: string, parentLabel: string, depth: number, context: PrefetchContext) {
     if (depth > EMBEDDED_PREFETCH_MAX_DEPTH || context.remaining <= 0) return;
     const state = currentState();
+    const generation = workspaceGeneration;
     const openLinks = parseEmbeddedLinks(content).filter(link => link.open);
     const uniqueIds = new Set(openLinks.map(link => state.blockIdByLabel[resolveEmbeddedLabel(link, parentLabel)]).filter(Boolean));
     const eager = uniqueIds.size <= EMBEDDED_PREFETCH_EAGER_UNIQUE_LIMIT;
@@ -134,6 +137,7 @@ function enqueueOpenDescendants(content: string, parentLabel: string, depth: num
             const before = currentState().blocksById[id];
             if (before?.content === undefined) await currentState().loadBlockContent(id);
         }, "descendant").then(() => {
+            if (generation !== workspaceGeneration) return;
             const loaded = currentState().blocksById[id];
             if (loaded?.content !== undefined && depth < EMBEDDED_PREFETCH_MAX_DEPTH) {
                 enqueueOpenDescendants(loaded.content, label, depth + 1, context);
@@ -168,4 +172,43 @@ export function getEmbeddedPrefetchStateForTests() {
 export function resetEmbeddedPrefetchWorkspace() {
     workspaceGeneration += 1;
     eagerIdsByRoot.clear();
+}
+
+// The short eager pass above handles first paint. The second pass walks unique
+// notes breadth first, without creating an editor or expanding a closed link.
+// Yield even for cached sources so a large graph cannot monopolize a frame.
+export async function prepareExpandedTab(
+    rootId: string, signal: AbortSignal,
+    yieldTurn: () => Promise<void> = () => new Promise(resolve => setTimeout(resolve, 0)),
+    linksIn: typeof parseEmbeddedLinks = parseEmbeddedLinks
+) {
+    const generation = workspaceGeneration;
+    const active = () => !signal.aborted && generation === workspaceGeneration &&
+        currentState().activeTab === rootId;
+    const pending = [rootId];
+    const seen = new Set(pending);
+    const batch = currentState().backendMode === "google" ? 1 : 3;
+    for (let start = 0; start < pending.length && active(); ) {
+        const ids = pending.slice(start, start + batch);
+        await Promise.all(ids.map(async id => {
+            if (currentState().blocksById[id]?.content === undefined) {
+                await scheduleEmbeddedBlockPrefetch(id, () => currentState().loadBlockContent(id), "descendant")
+                    .catch(() => undefined);
+            }
+            if (!active()) return;
+            const state = currentState();
+            const block = state.blocksById[id];
+            if (block?.content === undefined || !block.label) return;
+            for (const link of linksIn(block.content)) {
+                if (!link.open) continue;
+                const child = state.blockIdByLabel[resolveEmbeddedLabel(link, block.label)];
+                if (!child || seen.has(child)) continue;
+                seen.add(child);
+                pending.push(child);
+            }
+        }));
+        if (start + ids.length < pending.length && active()) await yieldTurn();
+        start += ids.length;
+    }
+    return seen;
 }

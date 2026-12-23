@@ -1,3 +1,4 @@
+import { type EmbedPath, sourcePath, watchSourcePath } from "../lib/editor/embed-position";
 import { registerExplanation, disposeExplanation, type ExplanationFocus } from '../lib/math-explanation-focus';
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { recoverableLazy } from './RecoverableLazy';
@@ -7,7 +8,8 @@ import { search } from "@codemirror/search";
 import { markdown } from "@codemirror/lang-markdown";
 import { mathMarkdownExtension } from "../lib/editor/math-markdown-extension";
 import { headingPlugin, removeHeadingPrefix } from "../lib/editor/heading-plugin";
-import { headingFolding } from "../lib/editor/heading-fold";
+import { indentLines, proseIndentation } from "../lib/editor/line-indentation";
+import { headingFolding, toggleCurrentHeading, enterFoldedHeading } from "../lib/editor/heading-fold";
 import { foldState, foldedRanges, unfoldEffect } from "@codemirror/language";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { defaultKeymap, cursorLineStart, cursorLineEnd, selectLineStart, selectLineEnd } from "@codemirror/commands";
@@ -18,7 +20,7 @@ import { autocompletion, closeBrackets, closeBracketsKeymap, acceptCompletion, c
 import { latexCompletion } from "../lib/editor/latex-autocomplete";
 import { linkCompletion } from "../lib/editor/link-autocomplete";
 import { textCompletion } from "../lib/editor/text-autocomplete";
-import { clearEmbeddedVisualMove, clearTransientEmbeddedOpen, embeddedAtomicRanges, embeddedBlockPlugin, embeddedObjectInputHandler, embeddedObjectSelectionField, parentLabelFacet, visitedLabelsFacet, occurrencePathFacet, parsedLinksField, transientEmbeddedOpenField, embedTooltipField, enterOpenEmbeddedAtEnd, runEmbeddedKey, runEmbeddedGroupNavigation, openEmbeddedTargetInTab } from "../lib/editor/embedded-block-plugin";
+import { resumeEmbeddedLayout, clearEmbeddedVisualMove, clearTransientEmbeddedOpen, embeddedAtomicRanges, embeddedBlockPlugin, embeddedObjectInputHandler, embeddedObjectSelectionField, parentLabelFacet, visitedLabelsFacet, occurrencePathFacet, parsedLinksField, transientEmbeddedOpenField, embedTooltipField, enterOpenEmbeddedAtEnd, runEmbeddedKey, runEmbeddedGroupNavigation, openEmbeddedTargetInTab } from "../lib/editor/embedded-block-plugin";
 import { runLogicalVerticalNavigation, scheduleFinalNavigationReveal } from "../lib/editor/logical-navigation";
 import { ligaturePlugin } from "../lib/editor/ligature-plugin";
 import { imagePlugin } from "../lib/editor/image-plugin";
@@ -26,6 +28,7 @@ import { urlPlugin } from "../lib/editor/url-plugin";
 import { autoReplaceFilter } from "../lib/editor/auto-replace";
 import { registerEditorBoundaryHandlers, unregisterEditorBoundaryHandlers } from "../lib/editor/editor-boundary-registry";
 import { findActiveEmbeddedTarget, resolveEmbeddedLabel } from "../lib/embedded-link-syntax";
+import { initialLayoutHints, registerLayoutTarget, watchTabLayout } from "../lib/editor/tab-layout";
 import { scheduleEmbeddedDescendantPrefetch } from "../lib/embedded-prefetch";
 import { useStore } from "../store";
 import { historyEditorKey, registerHistorySelectionReader, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelection } from '../lib/editor-history-selection';
@@ -43,6 +46,37 @@ function historySelection(state: EditorState): HistorySelection {
 let isGlobalMousePressed = false;
 const MathExplanationPopover = recoverableLazy('MathExplanationPopover', () => import('./MathExplanationPopover'), module => module.MathExplanationPopover);
 type OpenExplanation = import('./MathExplanationPopover').OpenMathExplanation;
+// Style modules are registered by identity and retained for the document's
+// lifetime. Sharing this extension prevents one stylesheet per nested mount.
+const sharedEditorTheme = EditorView.theme({
+    "&": {
+        backgroundColor: "transparent !important",
+        fontSize: "16px",
+        fontFamily: "var(--font-sans)",
+        outline: "none",
+        overflow: "visible"
+    },
+    "&.cm-focused": { outline: "none" },
+    ".cm-content": { caretColor: "var(--color-accent)", padding: "0", color: "var(--color-primary) !important", fontFamily: "var(--font-sans) !important" },
+    ".cm-cursor, .cm-dropCursor": { borderLeftWidth: "2px !important", borderLeftColor: "var(--color-accent) !important" },
+    "&.cm-embedded-object-selected .cm-cursor": { display: "none !important" },
+    ".cm-line": { padding: "0", lineHeight: "1.6" },
+    ".cm-gutters": { backgroundColor: "transparent !important", color: "var(--color-secondary)", border: "none" },
+    ".cm-selectionBackground, .cm-content ::selection": {
+        backgroundColor: "rgba(100, 150, 255, 0.4) !important"
+    },
+    "&.cm-focused .cm-selectionBackground": {
+        backgroundColor: "rgba(100, 150, 255, 0.4) !important"
+    },
+    ".cm-tooltip": {
+        border: "none",
+        zIndex: "9999"
+    },
+    ".cm-scroller": {
+        overflow: "visible !important"
+    }
+});
+
 const editorStateCache = new Map<string, { doc: string; json: unknown; group?: string }>();
 const MAX_CACHED_EDITOR_STATES = 256;
 
@@ -114,7 +148,7 @@ export interface CodeMirrorEditorProps {
     onFocus?: () => void;
     parentLabel?: string;
     visitedLabels?: string[];
-    occurrencePath?: string[];
+    occurrencePath?: EmbedPath;
     onEsc?: () => void;
     onImagePaste?: (file: File, insertContent: (text: string) => void, assertInsertable: () => void) => void;
     onReady?: (view: EditorView) => void;
@@ -186,14 +220,20 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
     stateCacheGroupRef.current = stateCacheGroup;
     const editorOrigin = (): HistoryEditorOrigin | undefined => blockId && stateCacheGroupRef.current ? {
         tabId: stateCacheGroupRef.current, blockId,
-        occurrenceKey: occurrencePathRef.current?.length ? JSON.stringify(occurrencePathRef.current) : null
+        occurrenceKey: occurrencePathRef.current?.length ? JSON.stringify(sourcePath(occurrencePathRef.current)) : null
     } : undefined;
 
     useEffect(() => {
-        const origin = editorOrigin();
         const view = viewRef.current;
-        if (origin && view && !isReadOnly) return registerHistorySelectionReader(origin, () => historySelection(view.state));
-    }, [blockId, stateCacheGroup, JSON.stringify(occurrencePath), isReadOnly]);
+        if (!view || isReadOnly || !blockId || !stateCacheGroup) return;
+        let unregister: (() => void) | undefined;
+        const stop = watchSourcePath(occurrencePath ?? [], () => {
+            unregister?.();
+            const origin = editorOrigin();
+            if (origin) unregister = registerHistorySelectionReader(origin, () => historySelection(view.state));
+        });
+        return () => { stop(); unregister?.(); };
+    }, [blockId, stateCacheGroup, occurrencePath, isReadOnly]);
 
     useEffect(() => {
         onReadyRef.current = onReady;
@@ -241,6 +281,18 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
         scheduleEmbeddedDescendantPrefetch(content, parentLabel, visitedIds);
     }, [content, parentLabel, (visitedLabels || []).join("\u0000")]);
 
+    useEffect(() => {
+        if (viewRef.current && blockId && stateCacheGroup) {
+            return registerLayoutTarget(viewRef.current, stateCacheGroup, blockId, (visitedLabels?.length ?? 1) - 1);
+        }
+    }, [blockId, stateCacheGroup, visitedLabels?.length]);
+
+    useEffect(() => {
+        const view = viewRef.current;
+        if (!findRoot || !view || !blockId) return;
+        return watchTabLayout(view, blockId, resumeEmbeddedLayout);
+    }, [findRoot, blockId, macros, parentLabel]);
+
     useLayoutEffect(() => {
         if (!containerRef.current) return;
         
@@ -263,42 +315,6 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
             }
         ]);
 
-        const indentBlockMath = (view: EditorView, outdent = false) => {
-            if (view.state.readOnly) return false;
-
-            const selection = view.state.selection.main;
-            const startLine = view.state.doc.lineAt(selection.from);
-            let endLine = view.state.doc.lineAt(selection.to);
-            if (!selection.empty && selection.to === endLine.from && endLine.number > startLine.number) {
-                endLine = view.state.doc.line(endLine.number - 1);
-            }
-
-            const ranges = view.state.field(parsedRangesField, false);
-            const blockMath = ranges?.find(range =>
-                range.type === "blockMath" &&
-                startLine.from >= range.from + 2 &&
-                startLine.from < range.to - 2 &&
-                endLine.to <= range.to - 2
-            );
-            if (!blockMath) return false;
-
-            const changes = [];
-            for (let lineNumber = startLine.number; lineNumber <= endLine.number; lineNumber++) {
-                const line = view.state.doc.line(lineNumber);
-                if (outdent) {
-                    const leadingSpaces = line.text.match(/^ {1,2}/)?.[0].length ?? 0;
-                    if (leadingSpaces > 0) changes.push({ from: line.from, to: line.from + leadingSpaces, insert: "" });
-                } else {
-                    changes.push({ from: line.from, insert: "  " });
-                }
-            }
-
-            if (changes.length > 0) {
-                view.dispatch({ changes, scrollIntoView: true, userEvent: "input.type" });
-            }
-            return true;
-        };
-
         const continueMarkup = (view: EditorView) => {
                     if (completionStatus(view.state) === "active") return false;
 
@@ -312,12 +328,15 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                     const orderedMatch = lineText.match(/^(\s*)(\d+)([.)])(\s+)/);
                     const markerMatch = quoteMatch || bulletMatch || orderedMatch;
 
-                    if (markerMatch) {
+                    // A leading sign or inequality in TeX is not a list or quote.
+                    if (markerMatch && !view.state.field(parsedRangesField).some(range =>
+                        range.type === "blockMath" && range.from < line.from && line.from < range.to)) {
                         const markerEnd = markerMatch[0].length;
                         const content = lineText.slice(markerEnd);
 
-                        // A second Enter on an empty marker exits the quote/list.
+                        // Empty nested items move out one level before exiting the list.
                         if (content.trim() === "") {
+                            if (!quoteMatch && markerMatch[1]) return indentLines(view, true);
                             view.dispatch({
                                 changes: { from: line.from, to: line.to, insert: "" },
                                 selection: { anchor: line.from },
@@ -418,7 +437,8 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
             },
             {
                 key: "Mod-Enter",
-                run: openEmbeddedTargetInTab
+                run: view => completionStatus(view.state) !== "active" &&
+                    (openEmbeddedTargetInTab(view) || toggleCurrentHeading(view))
             },
             {
                 key: "Escape",
@@ -427,7 +447,12 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                         closeCompletion(view);
                         return true;
                     }
-                    if (!onEscRef.current) return false;
+                    if (!onEscRef.current) {
+                        // Pending suggestions can consume Escape before CodeMirror
+                        // enables its usual two-second Tab escape window.
+                        if (completionStatus(view.state) === "pending") view.setTabFocusMode(2000);
+                        return false;
+                    }
                     onEscRef.current();
                     return true;
                 }
@@ -436,7 +461,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 key: "Enter",
                 run: (view) => {
                     if (completionStatus(view.state) === "active") return false;
-                    return runEmbeddedKey(view, "Enter") || continueMarkup(view);
+                    return runEmbeddedKey(view, "Enter") || enterFoldedHeading(view) || continueMarkup(view);
                 }
             },
             {
@@ -618,6 +643,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 }]),
                 keymap.of([...closeBracketsKeymap, ...defaultKeymap]),
                 markdown({ addKeymap: false, extensions: [mathMarkdownExtension] }),
+                Prec.lowest(proseIndentation),
                 headingPlugin,
                 headingFolding,
                 EditorState.languageData.of(() => [{ closeBrackets: { brackets: ["(", "[", "{", "'", '"', "$"] } }]),
@@ -626,10 +652,6 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 visitedLabelsCompartmentRef.current.of(visitedLabelsFacet.of(visitedLabelsRef.current || [])),
                 occurrencePathCompartmentRef.current.of(occurrencePathFacet.of(occurrencePathRef.current || [])),
                 readOnlyCompartmentRef.current.of([
-                    // Dormant editors are not user-editable, but their embedded
-                    // title widgets still dispatch programmatic open/close
-                    // transactions. Reserve state-level readOnly for genuinely
-                    // read-only workspaces and use editable=false for dormancy.
                     EditorState.readOnly.of(!!isReadOnly),
                     // A dormant editor is still a normal CodeMirror surface.
                     // Dormancy controls focus ownership, not browser editing
@@ -637,7 +659,9 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                     // handled natively instead of being replayed synthetically.
                     EditorView.editable.of(!isReadOnly)
                 ]),
-                editorFocusField,
+                // Warm nested views start with rendered math and links. A
+                // temporary focused state would build a second set of widgets.
+                editorFocusField.init(() => !isReadOnly && !historyBusy && isFocused),
                 findHighlightField,
                 autoClosingDollarField,
                 parsedRangesField,
@@ -654,6 +678,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 })),
                 embeddedAtomicRanges,
                 embeddedObjectInputHandler,
+                initialLayoutHints(stateCacheGroup, blockId, (visitedLabels?.length ?? 1) - 1, content),
                 embeddedBlockPlugin,
                 embedTooltipField,
                 ligaturePlugin,
@@ -695,6 +720,8 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                         const textBefore = line.text.slice(0, head - line.from);
                         const textAfter = line.text.slice(head - line.from);
                         
+                        if (view.state.readOnly) return false;
+                        if (!view.state.selection.main.empty) return indentLines(view);
                         const matchBefore = textBefore.match(/\[\[([^\]\|]*)$/);
                         if (matchBefore) {
                             const matchAfter = textAfter.match(/^([^\]\|]*)/);
@@ -705,18 +732,23 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                             if (parentLabel) {
                                 view.dispatch({
                                     changes: { from: replaceFrom, to: replaceTo, insert: parentLabel },
-                                    selection: { anchor: replaceFrom + parentLabel.length }
+                                    selection: { anchor: replaceFrom + parentLabel.length },
+                                    userEvent: "input.complete"
                                 });
                                 // also close autocomplete if open
                                 closeCompletion(view);
                                 return true;
                             }
                         }
-                        return indentBlockMath(view);
+                        if (completionStatus(view.state) === "active") {
+                            acceptCompletion(view);
+                            return true;
+                        }
+                        return indentLines(view);
                     } 
                 }, {
                     key: "Shift-Tab",
-                    run: (view) => indentBlockMath(view, true)
+                    run: (view) => indentLines(view, true)
                 }]),
                 autocompletion({
                     override: [latexCompletion, linkCompletion, textCompletion],
@@ -862,34 +894,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                         onBlurRef.current(update.state.doc.toString());
                     }
                 }),
-                EditorView.theme({
-                    "&": {
-                        backgroundColor: "transparent !important",
-                        fontSize: "16px",
-                        fontFamily: "var(--font-sans)",
-                        outline: "none",
-                        overflow: "visible"
-                    },
-                    "&.cm-focused": { outline: "none" },
-                    ".cm-content": { caretColor: "var(--color-accent)", padding: "0", color: "var(--color-primary) !important", fontFamily: "var(--font-sans) !important" },
-                    ".cm-cursor, .cm-dropCursor": { borderLeftWidth: "2px !important", borderLeftColor: "var(--color-accent) !important" },
-                    "&.cm-embedded-object-selected .cm-cursor": { display: "none !important" },
-                    ".cm-line": { padding: "0", lineHeight: "1.6" },
-                    ".cm-gutters": { backgroundColor: "transparent !important", color: "var(--color-secondary)", border: "none" },
-                    ".cm-selectionBackground, .cm-content ::selection": {
-                        backgroundColor: "rgba(100, 150, 255, 0.4) !important"
-                    },
-                    "&.cm-focused .cm-selectionBackground": {
-                        backgroundColor: "rgba(100, 150, 255, 0.4) !important"
-                    },
-                    ".cm-tooltip": {
-                        border: "none",
-                        zIndex: "9999"
-                    },
-                    ".cm-scroller": {
-                        overflow: "visible !important"
-                    }
-                }),
+                sharedEditorTheme,
                 search({ top: false })
             ];
         const cachedState = stateCacheKey ? editorStateCache.get(stateCacheKey) : undefined;
@@ -925,7 +930,11 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
 
         return () => {
             unregisterEditorBoundaryHandlers(view);
-            if (stateCacheKey) rememberEditorState(stateCacheKey, view.state, stateCacheGroupRef.current);
+            if (stateCacheKey) {
+                const path = occurrencePathRef.current;
+                const key = path?.length ? `embedded:${blockId}:${JSON.stringify(sourcePath(path))}` : stateCacheKey;
+                rememberEditorState(key, view.state, stateCacheGroupRef.current);
+            }
             view.destroy();
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -934,6 +943,10 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
     useLayoutEffect(() => {
         if (!viewRef.current) return;
         const temporarilyReadOnly = !!isReadOnly || historyBusy;
+        const { state } = viewRef.current;
+        if (state.readOnly === temporarilyReadOnly &&
+            state.field(editorFocusField) === (!temporarilyReadOnly && isFocused) &&
+            (temporarilyReadOnly || !state.field(transientEmbeddedOpenField).size)) return;
         viewRef.current.dispatch({
             effects: [readOnlyCompartmentRef.current.reconfigure([
                 EditorState.readOnly.of(temporarilyReadOnly),
@@ -941,11 +954,11 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
             ]), setEditorFocus.of(!temporarilyReadOnly && isFocused), ...(!temporarilyReadOnly ? [clearTransientEmbeddedOpen.of(null)] : [])]
         });
         if (isReadOnly && viewRef.current.hasFocus) viewRef.current.contentDOM.blur();
-    }, [isReadOnly, isDormant, historyBusy]);
+    }, [isReadOnly, historyBusy]);
 
     useEffect(() => {
         let focusRetryFrame: number | null = null;
-        if (viewRef.current) {
+        if (viewRef.current && viewRef.current.state.field(editorFocusField) !== (!isReadOnly && isFocused)) {
             viewRef.current.dispatch({ effects: setEditorFocus.of(!isReadOnly && isFocused) });
         }
 
@@ -1030,6 +1043,21 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                     start++;
                 }
                 
+                // With identical adjacent references the longest prefix can
+                // delete the original instead of the pasted copy. Prefer the
+                // recorded edit boundary only when it gives the exact same text.
+                if (isHistoryReplay && selectionRestore?.origin.blockId === blockId &&
+                    currentDoc.length !== content.length && currentDoc.includes('[[')) {
+                    const saved = selectionRestore.selection;
+                    const head = saved.ranges[saved.mainIndex].head;
+                    const delta = content.length - currentDoc.length;
+                    const boundary = head - Math.max(0, delta);
+                    if (boundary >= 0 && boundary < start &&
+                        currentDoc.slice(boundary + Math.max(0, -delta)) === content.slice(head)) {
+                        start = boundary;
+                    }
+                }
+
                 let endCurrent = currentDoc.length - 1;
                 let endContent = content.length - 1;
                 while (endCurrent >= start && endContent >= start && currentDoc[endCurrent] === content[endContent]) {
@@ -1122,7 +1150,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 visitedLabelsRef.current = visitedLabels;
                 effects.push(visitedLabelsCompartmentRef.current.reconfigure(visitedLabelsFacet.of(visitedLabels || [])));
             }
-            if (JSON.stringify(occurrencePath) !== JSON.stringify(occurrencePathRef.current)) {
+            if (occurrencePath !== occurrencePathRef.current) {
                 occurrencePathRef.current = occurrencePath;
                 effects.push(occurrencePathCompartmentRef.current.reconfigure(occurrencePathFacet.of(occurrencePath || [])));
             }

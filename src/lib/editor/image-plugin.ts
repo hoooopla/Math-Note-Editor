@@ -155,15 +155,16 @@ function buildImageDecorations(view: EditorView) {
             const start = window.from + match.from;
             const end = window.from + match.to;
             let syntaxNode = syntaxTree(view.state).resolveInner(start, 1);
-            let inCode = false;
+            let protectedSource = false;
             while (syntaxNode) {
-                if (syntaxNode.name === 'InlineCode' || syntaxNode.name === 'FencedCode' || syntaxNode.name === 'CodeBlock') {
-                    inCode = true;
+                if (syntaxNode.name === 'InlineCode' || syntaxNode.name === 'FencedCode' || syntaxNode.name === 'CodeBlock' ||
+                    syntaxNode.name === 'DisplayMath' || syntaxNode.name === 'BlockMath' || syntaxNode.name === 'InlineMath') {
+                    protectedSource = true;
                     break;
                 }
                 syntaxNode = syntaxNode.parent;
             }
-            if (inCode) continue;
+            if (protectedSource) continue;
             const src = match.src;
             const width = match.width;
             const hasSelectionInside = !view.state.readOnly && selection.from <= end && selection.to >= start;

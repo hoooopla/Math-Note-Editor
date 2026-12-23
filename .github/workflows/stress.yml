@@ -53,6 +53,8 @@ jobs:
       - run: npm ci
       - run: npm run build:desktop
       - run: npm run test:stress:desktop
+        env:
+          MATH_NOTE_SHOW_TEST_WINDOW: '1' # Exercise native paste on the dedicated macOS runner.
       - name: Upload desktop stress summary
         if: always()
         uses: actions/upload-artifact@v4

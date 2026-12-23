@@ -24,24 +24,33 @@ export function parseEmbeddedText(rawInput: string): Omit<EmbeddedLinkSyntax, "f
     return parseCore(rawInput);
 }
 
-let parsedLinkCache: { source: string; links: EmbeddedLinkSyntax[] } | undefined;
-const MAX_PARSED_LINK_CACHE_CHARS = 500_000;
+// The same source is used by the editor, layout, outline and prefetch.
+const parsedLinkCache = new Map<string, EmbeddedLinkSyntax[]>();
+let parsedLinkChars = 0;
 
 export function clearParsedLinkCache() {
-    parsedLinkCache = undefined;
+    parsedLinkCache.clear();
+    parsedLinkChars = 0;
 }
 
 export function parseEmbeddedLinks(documentText: string): EmbeddedLinkSyntax[] {
-    if (parsedLinkCache?.source === documentText) {
-        // Callers retain the original mutable-array API. Occurrence IDs are
-        // assigned by each editor, never shared through this source cache.
-        return parsedLinkCache.links.map(link => ({ ...link }));
+    if (!documentText.includes('[[')) return [];
+    const cached = parsedLinkCache.get(documentText);
+    if (cached) {
+        parsedLinkCache.delete(documentText);
+        parsedLinkCache.set(documentText, cached);
+        return cached.map(link => ({ ...link }));
     }
     const links = parseLinksCore(documentText);
-    // Reuse consecutive consumers of one document (editor parsing then derived
-    // references), without retaining a working set of different note bodies.
-    parsedLinkCache = documentText.length <= MAX_PARSED_LINK_CACHE_CHARS && links.length <= 2048
-        ? { source: documentText, links: links.map(link => ({ ...link })) } : undefined;
+    if (documentText.length <= 500_000 && links.length <= 2048) {
+        parsedLinkCache.set(documentText, links.map(link => ({ ...link })));
+        parsedLinkChars += documentText.length;
+        while (parsedLinkCache.size > 128 || parsedLinkChars > 1_000_000) {
+            const oldest = parsedLinkCache.keys().next().value!;
+            parsedLinkChars -= oldest.length;
+            parsedLinkCache.delete(oldest);
+        }
+    }
     return links;
 }
 

@@ -1,3 +1,4 @@
+import { hostSourceKey } from "../lib/editor/embed-position";
 import { resolveEmbeddedLabel } from "../lib/embedded-link-syntax";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { EditorView } from '@codemirror/view';
@@ -30,11 +31,13 @@ function foldedHeadingKeys(rootId: string, nodes: OutlineNode[]): Set<string> {
     const folded = new Set<string>();
     const panel = document.getElementById(`block-tab-panel-${rootId}`);
     if (!panel) return folded;
+    const hosts = new Map(Array.from(panel.querySelectorAll<HTMLElement>('[data-occurrence-key]'),
+        host => [hostSourceKey(host), host] as const));
     const visit = (items: OutlineNode[]) => items.forEach(node => {
         if (node.kind === 'heading') {
             const key = JSON.stringify(node.path.map(segment => `${segment.blockId}@${segment.from}`));
             const host = node.path.length
-                ? Array.from(panel.querySelectorAll<HTMLElement>('[data-occurrence-key]')).find(element => element.dataset.occurrenceKey === key)
+                ? hosts.get(key)
                 : panel.querySelector<HTMLElement>('[data-block-root]');
             const view = host && editorIn(host);
             if (view && node.from < view.state.doc.length) {
@@ -73,7 +76,7 @@ async function navigate(rootId: string, node: OutlineNode): Promise<boolean> {
         occurrencePath.push(`${target.id}@${link.from}`);
         const key = JSON.stringify(occurrencePath);
         const findHost = () => Array.from(panel.querySelectorAll<HTMLElement>('[data-occurrence-key]'))
-            .find(element => element.dataset.occurrenceKey === key);
+            .find(element => hostSourceKey(element) === key);
         let host = findHost();
         if (!host) title.click();
         host = await findUntil(findHost) || undefined;

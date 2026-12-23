@@ -680,3 +680,39 @@ body {
 @media (hover: none) { .cm-heading-fold-toggle { opacity: 1; } }
 .cm-heading-fold-toggle:hover { color: var(--color-accent); }
 .cm-heading-fold-placeholder { margin-left: .35em; border: 0; border-radius: .3em; padding: 0 .3em; background: var(--color-surface); color: var(--color-secondary); font: inherit; cursor: pointer; }
+
+.cm-content .cm-line.cm-prose-indent {
+  padding-left: var(--prose-indent);
+  text-indent: calc(-1 * var(--prose-indent));
+}
+.cm-indent-spaces {
+  font-family: var(--font-mono);
+  word-spacing: calc(.75em - 1ch);
+}
+.cm-prose-indent :is(.katex, .cm-embedded-block-wrapper, .cm-math-inline, .cm-math-block) {
+  text-indent: 0;
+}
+.cm-list-prefix {
+  display: inline-block;
+  width: var(--marker-width);
+  text-indent: 0;
+}
+.cm-list-dot {
+  display: inline-block;
+  position: relative;
+  width: 0;
+  pointer-events: none;
+}
+/* The following marker space reserves the full column, including the dot. */
+.cm-list-dot::before {
+  content: "";
+  position: absolute;
+  bottom: .15em;
+  left: .35em;
+  width: .38em;
+  height: .38em;
+  border-radius: 50%;
+  background: var(--color-accent);
+}
+.cm-list-dot[data-level="1"]::before { background: none; border: 1px solid var(--color-accent); }
+.cm-list-dot[data-level="2"]::before { border-radius: 1px; }
