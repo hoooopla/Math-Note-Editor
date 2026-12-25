@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Align the caret and underlined text with list content. Preserve heading colors across arrows and mixed formatting.
+- Add a user guide, Markdown reference, AI authoring instructions and linked example notes.
+
+## 1.2.3
+
+- Improve nested reading performance and separate Markdown formatting from math.
+- Add keyboard indentation, nested list alignment and heading fold controls.
+
+## 1.2.2
+
+- Improve undo safety and scrolling stability across nested notes.
+- Support relative references to ancestors and siblings.
+
 ## 1.2.0
 
 - Improve loading and navigation in large notes with nested embeds, bounded
