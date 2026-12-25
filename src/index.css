@@ -233,8 +233,13 @@ body {
 .cm-content .cm-line.cm-heading-level-6 { font-size: 0.98em; }
 /* One Dark paints Markdown heading text red; keep the ordinary text white
    without overriding rendered math, editable LaTeX, links, or embed widgets. */
-.cm-content .cm-line.cm-heading-line > span:not([class*="cm-"]) {
+.cm-content .cm-line.cm-heading-line > span:not([class*="cm-"]),
+.cm-content .cm-line.cm-heading-line .cm-ligature,
+.cm-content .cm-line.cm-heading-line .cm-ligature > span {
   color: var(--color-primary) !important;
+}
+.cm-content .cm-line.cm-heading-line :is(.cm-format-bold, .cm-format-italic, .cm-underline-run, .cm-markdown-link) > span:not([class*="cm-"]) {
+  color: inherit !important;
 }
 .cm-heading-marker,
 .cm-heading-marker * { color: var(--color-accent) !important; }
@@ -618,8 +623,9 @@ body {
 }
 
 .cm-content .cm-underline-run {
-  display: inline-flex;
-  align-items: baseline;
+  /* Keep the text in the line's flow so hanging indents apply only once. */
+  display: inline;
+  text-indent: 0;
   border-bottom: 1px solid currentColor;
   text-decoration: none;
   font-style: normal !important;

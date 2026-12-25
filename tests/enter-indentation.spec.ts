@@ -139,10 +139,11 @@ test('nested prose and lists use aligned stops including wrapped continuations',
     await page.setViewportSize({width: 720, height: 850});
     const editor = await openEditor(page);
     await replaceEditorText(page, editor, ['Plain','  Top','    Inner','* First','  - Second','    + Third',
-        '  1. Numbered','  * ' + 'Wrapping '.repeat(15), '  12. ' + 'Wrapping '.repeat(15)].join('\n'));
+        '  1. Numbered','  * ' + 'Wrapping '.repeat(15), '  12. ' + 'Wrapping '.repeat(15),
+        '  * _' + 'Wrapping '.repeat(15).trimEnd() + '_', '    + _Underlined_'].join('\n'));
     await editor.evaluate(el => el.blur());
     await page.evaluate(() => document.fonts.ready);
-    await expect(editor.locator('.cm-list-dot')).toHaveCount(4);
+    await expect(editor.locator('.cm-list-dot')).toHaveCount(6);
     const positions = await editor.evaluate(el => Array.from(el.querySelectorAll(':scope > .cm-line')).map(line => {
         const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
         const range = document.createRange();
@@ -162,7 +163,10 @@ test('nested prose and lists use aligned stops including wrapped continuations',
     expect(Math.abs(x[3]-x[1])).toBeLessThan(1);
     expect(Math.abs(x[4]-x[2])).toBeLessThan(1);
     expect(Math.abs(x[6]-x[4])).toBeLessThan(1);
-    for (const wrapped of positions.slice(7)) {
+    // Measure the glyphs, since the underline box can align while its text overlaps the bullet.
+    expect(Math.abs(x[9]-x[4])).toBeLessThan(1);
+    expect(Math.abs(x[10]-x[5])).toBeLessThan(1);
+    for (const wrapped of positions.slice(7, 10)) {
         expect(wrapped.length).toBeGreaterThan(1);
         expect(Math.abs(wrapped[0]-wrapped[1])).toBeLessThan(1);
     }

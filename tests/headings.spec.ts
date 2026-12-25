@@ -251,3 +251,41 @@ test('outline loads closed embedded headings one branch at a time', async ({ pag
     await outline.getByRole('button', { name: 'Expand Layer leaf' }).click();
     await expect(outline.getByRole('button', { name: 'Leaf heading', exact: true })).toBeVisible();
 });
+
+test('heading prose ligatures use the heading text color', async ({ page }) => {
+    await page.goto('/');
+    const editor = page.locator('.cm-content').first();
+    await editor.fill('### Einstein equation (maybe $c_2$ ~> theory)');
+    const heading = editor.locator('.cm-heading-line');
+    const arrow = heading.locator('.cm-ligature');
+    await expect(arrow).toHaveText('~>');
+    await expect.poll(() => arrow.evaluate(element => {
+        const text = element.firstElementChild ?? element;
+        return getComputedStyle(text).color === getComputedStyle(element.closest('.cm-heading-line')!).color;
+    })).toBe(true);
+});
+
+test('mixed heading prose keeps its color at all six levels', async ({ page }) => {
+    await page.goto('/');
+    const editor = page.locator('.cm-content').first();
+    const sample = '**bold** *italic* _underlined_ ~> => <= <=> $c_2$ `code` [link](https://example.com)';
+    await editor.fill(Array.from({ length: 6 }, (_, i) => '#'.repeat(i + 1) + ' ' + sample).join('\n\n') + '\n\nEnd');
+    const headings = editor.locator('.cm-heading-line');
+    await expect(headings).toHaveCount(6);
+    await expect(headings.locator('.katex')).toHaveCount(6);
+    await expect(headings.locator('.cm-markdown-link')).toHaveCount(6);
+    await expect(headings.locator('.cm-ligature')).toHaveCount(24);
+    const mismatches = await headings.evaluateAll(lines => lines.map(line => {
+        const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+        const wrong: string[] = [];
+        while (walker.nextNode()) {
+            const text = walker.currentNode.textContent!.trim();
+            if (!text || !/bold|italic|underlined|~>|=>|<=|code|link/.test(text)) continue;
+            const el = walker.currentNode.parentElement!;
+            const expected = el.closest('.cm-markdown-link') ?? line;
+            if (getComputedStyle(el).color !== getComputedStyle(expected).color) wrong.push(text);
+        }
+        return wrong;
+    }));
+    expect(mismatches).toEqual([[], [], [], [], [], []]);
+});
