@@ -6,7 +6,7 @@ import { parseEmbeddedLinks, resolveEmbeddedLabel, type EmbeddedLinkSyntax } fro
 import { scanImageReferences } from '../asset-reference';
 import { knownImageGeometry } from './image-resources';
 import { cachedParsedRanges, cacheDisplayMeasurement, livePreviewMacros, prepareMathElement, refreshMeasuredMath, resetDisplayMeasurements } from './katex-plugin';
-import { isEmbeddedPanelScrolling } from '../embedded-scroll-coordinator';
+import { isEmbeddedPanelScrolling, setEmbeddedPanelScrollTop } from '../embedded-scroll-coordinator';
 import { prepareExpandedTab } from '../embedded-prefetch';
 import { splitMathTitle } from '../note-display-core.mjs';
 
@@ -116,7 +116,20 @@ function applyMeasurement({ view, id, depth }: Target, entry: Measurement) {
         if (lines.size || previousLines.size) effects.push(setLines.of(lines));
     }
     if (entry.hasDisplays) effects.push(refreshMeasuredMath());
-    if (effects.length) view.dispatch({ effects });
+    if (!effects.length) return;
+
+    // Idle hints can add thousands of pixels above an unfocused reader.
+    // CodeMirror only compensates external scrollers during focus or recent
+    // input. Preserve the same source block across this synchronous update.
+    const panel = depth === 0 ? view.dom.closest<HTMLElement>('[role="tabpanel"]') : null;
+    const offset = panel && panel.scrollTop > 0 ? panel.getBoundingClientRect().top - view.documentTop : -1;
+    const anchor = offset >= 0 && offset < view.contentHeight
+        ? view.lineBlockAt(view.lineBlockAtHeight(offset).from) : null;
+    view.dispatch({ effects });
+    if (panel && anchor) {
+        const delta = view.lineBlockAt(anchor.from).top - anchor.top;
+        if (Math.abs(delta) > 0.5) setEmbeddedPanelScrollTop(panel, panel.scrollTop + delta);
+    }
 }
 type LayoutContext = {
     settings: EditorSettings;

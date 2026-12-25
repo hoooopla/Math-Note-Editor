@@ -117,23 +117,68 @@ test('keeps the visible passage continuous through a long math note on a phone',
         const bounds = (await panel.boundingBox())!;
         const x = Math.round(bounds.x + bounds.width / 2);
         const originY = Math.round(bounds.y + bounds.height * 0.73);
+        // Measure the displayed passage independently of CodeMirror's estimated
+        // height map. Ignore child editors, which repeat the same row labels.
+        const passage = () => panel.evaluate(panel => {
+            const root = panel.querySelector('.cm-content')!;
+            const bounds = panel.getBoundingClientRect();
+            for (const row of root.querySelectorAll(':scope > .cm-line')) {
+                const rect = row.getBoundingClientRect();
+                if (rect.bottom <= bounds.top + 100 || rect.top >= bounds.bottom) continue;
+                const match = /^Reading row (\d+)-(\d+)/.exec(row.textContent || '');
+                if (match) return { row: Number(match[1]) * 13 + Number(match[2]),
+                    y: rect.top - bounds.top, scroll: panel.scrollTop, height: panel.scrollHeight };
+            }
+            return null;
+        });
+        const trace: unknown[] = [];
         try {
+            // Let prior synthetic scrolls finish their correction window.
+            const initial = await passage();
+            await page.waitForTimeout(1000);
+            const idle = await passage();
+            trace.push({ initial, idle });
+            expect(initial).not.toBeNull();
+            expect(idle).not.toBeNull();
+            expect(Math.abs(idle!.row - initial!.row)).toBeLessThanOrEqual(8);
             for (const direction of [1, -1]) {
-                const start = (await readingPosition()).line;
+                const start = await passage();
+                expect(start).not.toBeNull();
+                const estimate = await readingPosition();
+                trace.push({ direction, start, estimate });
+                let previous = start!;
+                const sample = async () => {
+                    const current = await passage();
+                    trace.push(current);
+                    if (!current) return;
+                    expect(Math.abs(current.row - previous.row)).toBeLessThanOrEqual(8);
+                    expect(Math.abs(current.row - start!.row)).toBeLessThan(20);
+                    previous = current;
+                };
                 await input.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: originY }] });
                 for (let step = 1; step <= 14; step++) {
                     await input.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: originY - direction * step * 12 }] });
                     await page.waitForTimeout(20);
+                    await sample();
                 }
-                // Pause before lifting so the inertia of a fast flick does
-                // not affect the distance bound for this small drag.
                 await page.waitForTimeout(150);
                 await input.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-                await expect.poll(async () => ((await readingPosition()).line - start) * direction).toBeGreaterThan(0);
-                expect(Math.abs((await readingPosition()).line - start)).toBeLessThan(20);
+                // Include late anchor corrections before reversing the gesture.
+                for (let frame = 0; frame < 20; frame++) {
+                    await page.waitForTimeout(50);
+                    await sample();
+                }
+                const end = await passage();
+                const settled = await readingPosition();
+                trace.push({ end, settled });
+                expect(end).not.toBeNull();
+                const moved = end!.row === start!.row ? start!.y - end!.y : end!.row - start!.row;
+                expect(moved * direction).toBeGreaterThan(0);
+                expect(Math.abs(settled.line - estimate.line)).toBeLessThan(20);
             }
         } finally {
             await input.detach();
+            await info.attach('touch-positions', { body: JSON.stringify(trace), contentType: 'application/json' });
         }
     }
     // This test changes viewport width after the reading gesture has settled.
