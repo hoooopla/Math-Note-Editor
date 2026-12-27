@@ -6,7 +6,7 @@ import { parseEmbeddedLinks, resolveEmbeddedLabel, type EmbeddedLinkSyntax } fro
 import { scanImageReferences } from '../asset-reference';
 import { knownImageGeometry } from './image-resources';
 import { cachedParsedRanges, cacheDisplayMeasurement, livePreviewMacros, prepareMathElement, refreshMeasuredMath, resetDisplayMeasurements } from './katex-plugin';
-import { isEmbeddedPanelScrolling, setEmbeddedPanelScrollTop } from '../embedded-scroll-coordinator';
+import { getEmbeddedPanelUserIntentVersion, isEmbeddedPanelScrolling, setEmbeddedPanelScrollTop, subscribeToEmbeddedPanelScroll } from '../embedded-scroll-coordinator';
 import { prepareExpandedTab } from '../embedded-prefetch';
 import { splitMathTitle } from '../note-display-core.mjs';
 
@@ -351,7 +351,7 @@ export function watchTabLayout(view: EditorView, id: string, onResume: (panel: H
             stop?.();
             stop = undefined;
         } else if (!stop) {
-            stop = watchVisibleLayout(view, id);
+            stop = watchVisibleLayout(view, id, panel);
             onResume(panel);
         }
     };
@@ -365,7 +365,21 @@ export function watchTabLayout(view: EditorView, id: string, onResume: (panel: H
     };
 }
 
-function watchVisibleLayout(view: EditorView, id: string) {
+// A ResizeObserver sees the new wrapping already. Remember the passage when
+// scrolling settles, using the innermost editor at the panel's reading edge.
+function readingAnchor(root: EditorView, panel: HTMLElement) {
+    if (panel.scrollTop <= 0) return;
+    const rect = panel.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + 8)?.closest<HTMLElement>(".cm-editor");
+    const view = hit && root.dom.contains(hit) ? EditorView.findFromDOM(hit) ?? root : root;
+    const offset = rect.top - view.documentTop;
+    if (offset < 0 || offset >= view.contentHeight) return;
+    const from = view.lineBlockAtHeight(offset + 8).from;
+    const y = view.lineBlockAt(from).top - offset;
+    return { view, doc: view.state.doc, from, y };
+}
+
+function watchVisibleLayout(view: EditorView, id: string, panel: HTMLElement) {
     let width = view.contentDOM.clientWidth;
     const saved = warm.get(view);
     warm.delete(view);
@@ -394,12 +408,51 @@ function watchVisibleLayout(view: EditorView, id: string) {
     };
     if (reusable) prepared.set(id, heights);
     else schedule(1700);
+    let anchor: ReturnType<typeof readingAnchor>;
+    let resizeIntent: number | undefined;
+    let frame = 0;
+    let finish: ReturnType<typeof setTimeout>;
+    const remember = () => {
+        if (view.contentDOM.clientWidth === width) anchor = readingAnchor(view, panel);
+    };
+    const stopScroll = subscribeToEmbeddedPanelScroll(panel, scrolling => {
+        if (scrolling && resizeIntent === undefined) anchor = undefined;
+        if (!scrolling && resizeIntent === undefined) remember();
+    });
+    const restore = () => {
+        if (!anchor || resizeIntent === undefined) return;
+        const { view: owner, doc, from, y } = anchor;
+        if (resizeIntent !== getEmbeddedPanelUserIntentVersion(panel) ||
+            !owner.dom.isConnected || owner.state.doc !== doc || owner.composing) {
+            resizeIntent = undefined;
+            anchor = undefined;
+            return;
+        }
+        const delta = owner.lineBlockAt(from).top + owner.documentTop - panel.getBoundingClientRect().top - y;
+        if (Math.abs(delta) > 0.5) setEmbeddedPanelScrollTop(panel, panel.scrollTop + delta);
+    };
     const observer = new ResizeObserver(() => {
         const nextWidth = view.contentDOM.clientWidth;
         if (nextWidth && nextWidth !== width) {
             width = nextWidth;
             heights.clear();
             schedule(350);
+            if (anchor) {
+                resizeIntent ??= getEmbeddedPanelUserIntentVersion(panel);
+                clearTimeout(finish);
+                finish = setTimeout(() => {
+                    restore();
+                    resizeIntent = undefined;
+                    // Keep the original block across repeated resizes. A
+                    // shorter wrapped line can expose a different top block.
+                    if (!anchor) remember();
+                }, 1000);
+            }
+        }
+        // Both native wrapping and deferred measurements can change height.
+        if (resizeIntent !== undefined) {
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(restore);
         }
     });
     observer.observe(view.contentDOM);
@@ -433,6 +486,9 @@ function watchVisibleLayout(view: EditorView, id: string) {
         }
         prepared.delete(id);
         observer.disconnect();
+        stopScroll();
+        cancelAnimationFrame(frame);
+        clearTimeout(finish);
         unsubscribe();
         clearTimeout(timer);
         pending?.abort();

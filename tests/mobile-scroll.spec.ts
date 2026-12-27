@@ -187,7 +187,16 @@ test('keeps the visible passage continuous through a long math note on a phone',
     await page.waitForTimeout(1000);
     const before = await readingPosition();
     const originalWidth = (await panel.boundingBox())!.width;
-    await page.setViewportSize({ width: phone.viewport.width + 156, height: phone.viewport.height });
-    await expect.poll(async () => (await panel.boundingBox())!.width).toBeGreaterThan(originalWidth + 100);
-    await expect.poll(async () => Math.abs((await readingPosition(before.source)).y - before.y)).toBeLessThanOrEqual(80);
+    // Check the same passage after wrapping AND the delayed layout pass.
+    // An immediate poll can succeed before the first resize callback.
+    const drifts: number[] = [];
+    for (const extra of [156, 0, 104, 0]) {
+        await page.setViewportSize({ width: phone.viewport.width + extra, height: phone.viewport.height });
+        await expect.poll(async () => Math.abs((await panel.boundingBox())!.width - originalWidth - extra)).toBeLessThan(2);
+        await page.waitForTimeout(1200);
+        drifts.push((await readingPosition(before.source)).y - before.y);
+    }
+    console.log('Resize drift (px)', drifts);
+    await info.attach('resize-drift', { body: JSON.stringify(drifts), contentType: 'application/json' });
+    expect(Math.max(...drifts.map(Math.abs))).toBeLessThanOrEqual(80);
 });
