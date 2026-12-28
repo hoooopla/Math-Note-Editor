@@ -1393,10 +1393,15 @@ async function startServer() {
     await initBlocks();
 
     if (!isTestMode && fsSync.existsSync(BLOCKS_DIR)) {
-        fsSync.watch(BLOCKS_DIR, { recursive: true }, (_, changedFilename) => {
+        const onNoteChange = (_event: string, changedFilename: string | null) => {
             const filename = changedFilename?.replace(/\\/g, '/');
             if (filename?.endsWith('.md')) scheduleNoteCheck(filename);
-        });
+        };
+        fsSync.watch(BLOCKS_DIR, { recursive: true }, onNoteChange);
+        // Linux recursive watching can skip a known filename when a new
+        // inode replaces it before the directory rescan. Listen for raw
+        // root directory events too. scheduleNoteCheck coalesces duplicates.
+        if (process.platform === 'linux') fsSync.watch(BLOCKS_DIR, onNoteChange);
     }
 
     // Vite middleware for development
