@@ -371,13 +371,22 @@ async function createWindow() {
   installMenu();
   mainWindow.webContents.on('context-menu', async (_event, params) => {
     let selectedSpelling = null;
-    const word = params.selectionText?.trim();
-    if (params.isEditable && mainWindow.webContents.session.spellCheckerEnabled && !params.misspelledWord &&
-        word && /^[\p{L}][\p{L}\p{M}'’-]*$/u.test(word) && word.length <= 80) {
+    const contents = mainWindow.webContents;
+    if (params.isEditable && contents.session.spellCheckerEnabled &&
+        (!params.misspelledWord || !params.dictionarySuggestions?.length || !params.spellcheckEnabled)) {
       try {
-        selectedSpelling = await mainWindow.webContents.executeJavaScript(
-          `window.mathNotesDesktop.checkSelectedSpelling(${JSON.stringify(word)})`
+        const args = [params.selectionText?.trim().slice(0, 81), params.x, params.y, params.misspelledWord];
+        selectedSpelling = await contents.executeJavaScript(
+          `window.mathNotesDesktop.checkSelectedSpelling(...${JSON.stringify(args)})`
         );
+        if (Number.isSafeInteger(selectedSpelling?.id)) {
+          const id = selectedSpelling.id;
+          selectedSpelling.replace = async suggestion => {
+            if (contents.isDestroyed()) return;
+            const selected = await contents.executeJavaScript(`window.mathNotesDesktop.selectSpellingTarget(${id})`);
+            if (selected) await contents.insertText(suggestion);
+          };
+        }
       } catch { /* Keep the ordinary edit menu if spelling lookup is unavailable. */ }
     }
     let workspaceHistory = null;

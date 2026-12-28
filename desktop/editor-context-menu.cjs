@@ -2,14 +2,19 @@ function editorContextMenuTemplate(params, webContents, selectedSpelling = null,
   const template = [];
   const flags = params.editFlags || {};
 
-  const misspelledWord = params.misspelledWord || selectedSpelling?.word;
-  if (params.isEditable && (params.spellcheckEnabled || selectedSpelling) && misspelledWord) {
-    const suggestions = [...new Set(params.misspelledWord ? params.dictionarySuggestions || [] : selectedSpelling?.suggestions || [])].slice(0, 6);
+  const native = params.misspelledWord && params.dictionarySuggestions?.length;
+  const misspelledWord = native ? params.misspelledWord : selectedSpelling?.word || params.misspelledWord;
+  if (params.isEditable && (params.spellcheckEnabled || native || selectedSpelling) && misspelledWord) {
+    const suggestions = [...new Set(native ? params.dictionarySuggestions : selectedSpelling?.suggestions || [])].slice(0, 6);
     if (suggestions.length) {
       for (const suggestion of suggestions) {
         template.push({
           label: suggestion,
-          click: () => params.misspelledWord ? webContents.replaceMisspelling(suggestion) : webContents.insertText(suggestion)
+          click: () => {
+            if (!native && selectedSpelling?.replace) return selectedSpelling.replace(suggestion);
+            if (params.misspelledWord) return webContents.replaceMisspelling(suggestion);
+            return webContents.insertText(suggestion);
+          }
         });
       }
     } else {
