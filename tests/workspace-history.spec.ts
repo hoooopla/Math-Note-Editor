@@ -96,7 +96,7 @@ test('a failed undo retains the edit and can be retried', async ({ page, request
         return route.continue();
     });
     await page.keyboard.press('ControlOrMeta+z');
-    await expect(page.getByRole('alert')).toContainText('Undo storage failed');
+    await expect(page.getByRole('alert').filter({ hasText: 'Undo storage failed' })).toContainText('Undo storage failed');
     await expect(editor).toContainText('edited body');
     expect((await readNote(request, note.id)).content).toBe('edited body');
 

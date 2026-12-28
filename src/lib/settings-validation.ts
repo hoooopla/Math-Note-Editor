@@ -47,6 +47,8 @@ export function isValidSettingsShortcut(value: unknown): value is string {
 export function validateEditorSettings(raw: unknown): string[] {
     if (!record(raw)) return ['Settings must be a JSON object.'];
     const issues: string[] = [];
+    if ('smartRelativeLinks' in raw && typeof raw.smartRelativeLinks !== 'boolean')
+        issues.push('Smart relative links must be enabled or disabled.');
     if ('macros' in raw && (!record(raw.macros) || Object.values(raw.macros).some(value => typeof value !== 'string')))
         issues.push('Math macros must be an object of text replacements.');
     for (const key of ['customCommands', 'textCommands'] as const) {

@@ -1,3 +1,4 @@
+import { requestNoteDeletion } from './requestNoteDeletion';
 import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { findNearestExistingParentId, getOrderedBlocks, useStore } from "../store";
@@ -27,7 +28,6 @@ export const BlockContainer: React.FC<{ id: string }> = ({ id }) => {
     const setActiveBlock = useStore(state => state.setActiveBlock);
     const updateBlock = useStore(state => state.updateBlock);
     const flushBlock = useStore(state => state.flushBlock);
-    const deleteBlock = useStore(state => state.deleteBlock);
     const loadBlockContent = useStore(state => state.loadBlockContent);
     const blockLoadError = useStore(state => state.blockLoadErrors[id]);
     const setImageUploadParams = useStore(state => state.setImageUploadParams);
@@ -59,7 +59,6 @@ export const BlockContainer: React.FC<{ id: string }> = ({ id }) => {
         setActive={setActiveBlock} 
         updateBlock={updateBlock} 
         flushBlock={flushBlock}
-        deleteBlock={deleteBlock} 
     />;
 }
 
@@ -72,7 +71,6 @@ interface BlockProps {
     setActive: (id: string | null, dir?: "start"| "end"|null, path?: string[]|null, pos?: number|null) => void;
     updateBlock: (id: string, data: any, editor?: HistoryEditorEdit) => void;
     flushBlock: (id: string) => Promise<void>;
-    deleteBlock: (id: string) => void;
 }
 
 function fitLabelTail(label: string, width: number, source: HTMLElement) {
@@ -150,7 +148,7 @@ function ResponsiveBlockLabel({ id, label }: { id: string; label: string }) {
     );
 }
 
-export function Block({ block, isFocused, focusDirection, focusX, macros, setActive, updateBlock, flushBlock, deleteBlock }: BlockProps) {
+export function Block({ block, isFocused, focusDirection, focusX, macros, setActive, updateBlock, flushBlock }: BlockProps) {
     const isViewOnlyState = useStore(state => state.viewOnlyBlocks[block.id]);
     const backendMode = useStore(state => state.backendMode);
     const nearestParentId = useStore(state => findNearestExistingParentId(block.label, state.blockIdByLabel));
@@ -485,7 +483,7 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
                                     )}
                                     {!isViewOnly && (
                                         <button
-                                            onClick={() => { void useStore.getState().requestWorkspaceAction('Delete note', 'This note will be deleted from the workspace. You can undo this action.', async () => { await deleteBlock(block.id); }, { notes: [{ title: block.title, label: block.label }], destructive: true }); }}
+                                            onClick={() => requestNoteDeletion(block.id)}
                                             className="flex w-full items-center gap-2 px-3 py-2 text-left text-red-400 transition-colors hover:bg-red-400/10"
                                             title="Delete Block"
                                         >

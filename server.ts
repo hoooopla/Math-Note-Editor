@@ -1243,6 +1243,129 @@ app.delete("/api/blocks/:id", trackWorkspaceWrite(async (req, res) => {
     }
 }));
 
+// A notification is a hint, not proof of deletion. Invalidate an older
+// check even if it is already awaiting a workspace scan.
+const noteChecks = new Map<string, NodeJS.Timeout>();
+const unreadableNotes = new Set<string>();
+
+function scheduleNoteCheck(filename: string, attempt = 0) {
+    clearTimeout(noteChecks.get(filename));
+    const timer = setTimeout(async () => {
+        const current = () => noteChecks.get(filename) === timer;
+        try {
+            await reconcileNote(filename, current);
+            if (current() && unreadableNotes.delete(filename)) {
+                notifyClients({ type: 'watchWarning', count: unreadableNotes.size });
+            }
+        } catch (error) {
+            if (!current()) return;
+            if (attempt < 3) return scheduleNoteCheck(filename, attempt + 1);
+            console.warn('Unable to verify note on disk', filename, error);
+            unreadableNotes.add(filename);
+            notifyClients({ type: 'watchWarning', count: unreadableNotes.size });
+        } finally {
+            if (current()) noteChecks.delete(filename);
+        }
+    }, [100, 150, 350, 750][attempt]);
+    noteChecks.set(filename, timer);
+}
+
+async function readWatchedNote(filename: string) {
+    const target = path.join(BLOCKS_DIR, filename);
+    rejectWorkspaceSymlinks(target);
+    try {
+        return await fs.readFile(target, 'utf8');
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return null;
+    }
+}
+
+async function reconcileNote(filename: string, current: () => boolean) {
+    const content = await readWatchedNote(filename);
+    if (!current()) return;
+    if (content === null) {
+        const id = Array.from(blockIdToFileMap).find(([, file]) => file === filename)?.[0];
+        if (!id || !blocksMap.has(id)) return;
+        const original = blocksMap.get(id);
+        const unchanged = () => current() && blockIdToFileMap.get(id) === filename && blocksMap.get(id) === original;
+        // Finder may send only the old path. Allow a replacement to settle
+        // before scanning and recheck both identity and absence after the scan.
+        await new Promise(resolve => setTimeout(resolve, 200));
+        if (!unchanged()) return;
+        const restored = await readWatchedNote(filename);
+        if (!unchanged()) return;
+        if (restored !== null) return scheduleNoteCheck(filename);
+        let uncertain = false;
+        for (const file of await fs.readdir(BLOCKS_DIR, { recursive: true })) {
+            if (!unchanged()) return;
+            const candidate = file.replace(/\\/g, '/');
+            if (!candidate.endsWith('.md') || candidate === filename) continue;
+            try {
+                const text = await readWatchedNote(candidate);
+                if (text === null || blockFileId(parseFrontmatter(text).data, candidate) !== id) continue;
+                if (!unchanged()) return;
+                const reappeared = await readWatchedNote(filename);
+                if (!unchanged()) return;
+                if (reappeared !== null) return scheduleNoteCheck(filename);
+                const latest = await readWatchedNote(candidate);
+                if (!unchanged()) return;
+                if (latest === null || blockFileId(parseFrontmatter(latest).data, candidate) !== id) {
+                    uncertain = true;
+                    continue;
+                }
+                blockIdToFileMap.set(id, candidate);
+                scheduleNoteCheck(candidate);
+                return;
+            } catch { uncertain = true; }
+        }
+        if (!unchanged()) return;
+        if (uncertain) throw new Error('Could not rule out a renamed note');
+        const final = await readWatchedNote(filename);
+        if (!unchanged()) return;
+        if (final !== null) return scheduleNoteCheck(filename);
+        blocksMap.delete(id);
+        blockIdToFileMap.delete(id);
+        notifyClients({ type: 'delete', id });
+        return;
+    }
+
+    const parsed = parseFrontmatter(content);
+    const id = blockFileId(parsed.data, filename);
+    const mappedFilename = blockIdToFileMap.get(id);
+    if (mappedFilename && mappedFilename !== filename) {
+        // Some watchers report only the new path for an external
+        // rename. Check the old path on disk before treating the
+        // new path as a duplicate of the same note.
+        const mappedText = await readWatchedNote(mappedFilename);
+        if (mappedText !== null && blockFileId(parseFrontmatter(mappedText).data, mappedFilename) === id) {
+            console.error(`Ignoring duplicate block id "${id}" in "${filename}"; already loaded from "${mappedFilename}"`);
+            return;
+        }
+    }
+
+    if (!current()) return;
+    const existing = blocksMap.get(id);
+    const parsedTitle = normalizeBlockTitle(metadataText(parsed.data.title));
+    const parsedLabel = normalizeBlockLabel(metadataText(parsed.data.label));
+    if (existing && existing.content === parsed.content && existing.title === parsedTitle && existing.label === parsedLabel) {
+        if (mappedFilename !== filename) blockIdToFileMap.set(id, filename);
+        return; // No change or our own update
+    }
+
+    const newBlock: BlockData = {
+        id,
+        title: parsedTitle,
+        label: parsedLabel,
+        references: computeReferences(parsed.content),
+        content: parsed.content,
+        revision: blockRevision({ title: parsedTitle, label: parsedLabel, content: parsed.content })
+    };
+    blocksMap.set(id, newBlock);
+    blockIdToFileMap.set(id, filename);
+    notifyClients({ type: 'update', block: newBlock });
+}
+
 app.get("/api/events", (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -1258,6 +1381,7 @@ app.get("/api/events", (req, res) => {
     }, 30000);
 
     sseClients.push(res);
+    res.write(`data: ${JSON.stringify({ type: 'watchWarning', count: unreadableNotes.size })}\n\n`);
 
     req.on('close', () => {
         clearInterval(keepAlive);
@@ -1269,85 +1393,9 @@ async function startServer() {
     await initBlocks();
 
     if (!isTestMode && fsSync.existsSync(BLOCKS_DIR)) {
-        fsSync.watch(BLOCKS_DIR, { recursive: true }, (eventType, changedFilename) => {
+        fsSync.watch(BLOCKS_DIR, { recursive: true }, (_, changedFilename) => {
             const filename = changedFilename?.replace(/\\/g, '/');
-            if (!filename || !filename.endsWith('.md')) return;
-            
-            setTimeout(async () => {
-                const filePath = path.join(BLOCKS_DIR, filename);
-                let content;
-                try {
-                    rejectWorkspaceSymlinks(filePath);
-                    content = await fs.readFile(filePath, "utf-8");
-                } catch (e) {
-                    const id = Array.from(blockIdToFileMap.entries()).find(([k, v]) => v === filename)?.[0];
-                    if (id && blocksMap.has(id)) {
-                        // Finder may report the old name before the new name.
-                        // Find its ID at the new path before announcing deletion.
-                        const candidates = await fs.readdir(BLOCKS_DIR, { recursive: true });
-                        for (const candidate of candidates) {
-                            if (typeof candidate !== 'string' || !candidate.endsWith('.md') || candidate === filename) continue;
-                            const candidatePath = path.join(BLOCKS_DIR, candidate);
-                            try {
-                                rejectWorkspaceSymlinks(candidatePath);
-                                const parsedCandidate = parseFrontmatter(await fs.readFile(candidatePath, 'utf-8'));
-                                if (blockFileId(parsedCandidate.data, candidate) === id) {
-                                    blockIdToFileMap.set(id, candidate.replace(/\\/g, '/'));
-                                    return;
-                                }
-                            } catch { /* Ignore unreadable or unsafe candidates. */ }
-                        }
-                        blocksMap.delete(id);
-                        blockIdToFileMap.delete(id);
-                        notifyClients({ type: 'delete', id });
-                    }
-                    return;
-                }
-
-                const parsed = parseFrontmatter(content);
-                const id = blockFileId(parsed.data, filename);
-                const mappedFilename = blockIdToFileMap.get(id);
-                if (mappedFilename && mappedFilename !== filename) {
-                    // Some watchers report only the new path for an external
-                    // rename. Check the old path on disk before treating the
-                    // new path as a duplicate of the same note.
-                    try {
-                        const mappedPath = path.join(BLOCKS_DIR, mappedFilename);
-                        rejectWorkspaceSymlinks(mappedPath);
-                        const mappedText = await fs.readFile(mappedPath, 'utf-8');
-                        const mappedId = blockFileId(parseFrontmatter(mappedText).data, mappedFilename);
-                        if (mappedId === id) {
-                            console.error(`Ignoring duplicate block id "${id}" in "${filename}"; already loaded from "${mappedFilename}"`);
-                            return;
-                        }
-                    } catch (error) {
-                        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-                            console.warn(`Could not verify the previous path for note "${id}": ${error}`);
-                            return;
-                        }
-                    }
-                }
-                
-                const existing = blocksMap.get(id);
-                const parsedTitle = normalizeBlockTitle(metadataText(parsed.data.title));
-                const parsedLabel = normalizeBlockLabel(metadataText(parsed.data.label));
-                if (existing && existing.content === parsed.content && existing.title === parsedTitle && existing.label === parsedLabel) {
-                    if (mappedFilename !== filename) blockIdToFileMap.set(id, filename);
-                    return; // No change or our own update
-                }
-
-                const newBlock: BlockData = {
-                    id,
-                    title: parsedTitle,
-                    label: parsedLabel,
-                    references: computeReferences(parsed.content),
-                    content: parsed.content,
-                    revision: blockRevision({ title: parsedTitle, label: parsedLabel, content: parsed.content })
-                };
-                blocksMap.set(id, newBlock);
-                blockIdToFileMap.set(id, filename);
-                notifyClients({ type: 'update', block: newBlock });
-            }, 100);
+            if (filename?.endsWith('.md')) scheduleNoteCheck(filename);
         });
     }
 

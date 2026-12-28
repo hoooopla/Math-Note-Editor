@@ -157,6 +157,7 @@ export interface AppState {
   resetViewerDrafts: () => void;
   imageUploadParams: ImageUploadParams | null;
   setImageUploadParams: (params: ImageUploadParams | null) => void;
+  unreadableNotes: number;
   syncInterrupted: boolean;
   persistenceError: string | null;
   recoveredDrafts: RecoveryDraft[];
@@ -665,6 +666,7 @@ function emptyWorkspaceState(
     blockLoadErrors: {},
     recoveredDrafts: [],
     settings: createDefaultEditorSettings(),
+    unreadableNotes: 0,
     syncInterrupted: false,
     persistenceError: null,
     ...workspace
@@ -740,6 +742,7 @@ export const useStore = create<AppState>((set, get) => ({
   }); },
   imageUploadParams: null,
   setImageUploadParams: (params) => set({ imageUploadParams: params }),
+  unreadableNotes: 0,
   syncInterrupted: false,
   persistenceError: null,
   recoveredDrafts: [],
@@ -1775,7 +1778,9 @@ export const useStore = create<AppState>((set, get) => ({
       if (e.data === ':keepalive') return;
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === 'update' && msg.block) {
+        if (msg.type === 'watchWarning') {
+          set({ unreadableNotes: msg.count });
+        } else if (msg.type === 'update' && msg.block) {
           const previous = get().blocksById[msg.block.id];
           if (!dirtyBlockVersions.has(msg.block.id) && previous &&
             (previous.revision !== msg.block.revision ||

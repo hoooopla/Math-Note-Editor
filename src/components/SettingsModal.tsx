@@ -91,6 +91,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     const [localMathHighlightColor, setLocalMathHighlightColor] = useState<string>('#d19a66');
     const [localInlineBlockColorFilled, setLocalInlineBlockColorFilled] = useState<string>('#a8b5c2');
     const [localInlineBlockColorEmpty, setLocalInlineBlockColorEmpty] = useState<string>('#FF997D');
+    const [smartRelativeLinks, setSmartRelativeLinks] = useState(false);
     const [localInlineBlockTitleUnderlineOpacity, setLocalInlineBlockTitleUnderlineOpacity] = useState<number>(100);
     const [localInlineBlockIndentWidth, setLocalInlineBlockIndentWidth] = useState<number>(16);
     const [localStandoutBlockColorFilled, setLocalStandoutBlockColorFilled] = useState<string>('#a8b5c2');
@@ -151,6 +152,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
             }
             setLocalInlineBlockColorFilled(settings.inlineBlockTitleColorWithContent || '#a8b5c2');
             setLocalInlineBlockColorEmpty(settings.inlineBlockTitleColorEmpty || '#FF997D');
+            setSmartRelativeLinks(settings.smartRelativeLinks ?? false);
             setLocalInlineBlockTitleUnderlineOpacity(settings.inlineBlockTitleUnderlineOpacity ?? 100);
             setLocalInlineBlockIndentWidth(settings.inlineBlockIndentWidth ?? 16);
             setLocalStandoutBlockColorFilled(settings.standoutBlockTitleColorWithContent || '#a8b5c2');
@@ -318,6 +320,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
             outlineDockWidth: localOutlineDockWidth,
             inlineBlockTitleColorWithContent: localInlineBlockColorFilled.trim(),
             inlineBlockTitleColorEmpty: localInlineBlockColorEmpty.trim(),
+            smartRelativeLinks,
             inlineBlockTitleUnderlineOpacity: localInlineBlockTitleUnderlineOpacity,
             inlineBlockIndentWidth: localInlineBlockIndentWidth,
             standoutBlockTitleColorWithContent: localStandoutBlockColorFilled.trim(),
@@ -547,6 +550,14 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
 
                         {activeTab === 'commands' && (
                             <div className="max-w-2xl">
+                                <label className="flex items-center gap-2 font-semibold text-primary">
+                                    <input type="checkbox" checked={smartRelativeLinks} onChange={event => setSmartRelativeLinks(event.target.checked)} />
+                                    Smart relative links
+                                </label>
+                                <p className="mt-1 mb-6 text-sm text-secondary">
+                                    Use / for descendants and up to two ../ steps when they save at least 8 characters.
+                                    Moving a link to another note can change its target.
+                                </p>
                                 <h3 className="text-base font-semibold text-primary mb-1">Autocomplete Commands</h3>
                                 <p className="text-sm text-secondary mb-6">
                                     Define custom LaTeX commands to appear in autocompletion suggestions.

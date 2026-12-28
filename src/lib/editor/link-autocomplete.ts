@@ -47,6 +47,14 @@ function completionPreview(fullLabel: string, title: string, insertedText: strin
     return { dom: preview, destroy: () => root.unmount() };
 }
 
+function suggestedRelativePath(source: string, target: string): string | null {
+    if (!source) return null;
+    const path = relativeEmbeddedLabel(source, target);
+    if (!path || path.startsWith('../../../')) return null;
+    if (!path.startsWith('/') && target.length - path.length < 8) return null;
+    return resolveEmbeddedLabel({ label: path, relative: true }, source) === target ? path : null;
+}
+
 export function linkCompletion(context: CompletionContext): CompletionResult | null {
     const documentText = context.state.doc.toString();
     let activeTarget = findActiveEmbeddedTarget(documentText, context.pos, { allowUnclosed: false });
@@ -143,12 +151,14 @@ export function linkCompletion(context: CompletionContext): CompletionResult | n
         }
     }
     for (const { block, relativeText } of matches) {
-        const applyText = isRelative
-            ? encodeEmbeddedLabel(relativeText!, { relative: true })
+        const path = isRelative ? relativeText
+            : store.settings.smartRelativeLinks ? suggestedRelativePath(parentLabel, block.label) : null;
+        const applyText = path
+            ? encodeEmbeddedLabel(path, { relative: true })
             : encodeEmbeddedLabel(block.label);
         options.push({
             label: applyText,
-            displayLabel: `${isRelative ? "relative · " : ""}${distinguishingPath(block.label, suffixCounts)}`,
+            displayLabel: `${path ? "relative · " : ""}${distinguishingPath(block.label, suffixCounts)}`,
             detail: block.title && block.title !== block.label ? block.title : "",
             type: "link",
             info: () => completionPreview(block.label, block.title, applyText),

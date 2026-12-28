@@ -4837,3 +4837,41 @@ test('indents selected display-math lines with Tab and outdents with Shift+Tab',
     await page.keyboard.press('Shift+Tab');
     await expect.poll(() => editor.evaluate(element => element.textContent)).toContain('firstsecond');
 });
+
+test('smart relative links preview and insert short paths only when enabled', async ({ page }) => {
+    const source = 'Long common prefix/Chapter/Section/Source';
+    const cases = [
+        [source + '/Descendant', '/Descendant'],
+        ['Long common prefix/Chapter/Section/Sibling', '../Sibling'],
+        ['Long common prefix/Chapter/Cousin', '../../Cousin'],
+        ['Long common prefix/Distant', 'Long common prefix/Distant']
+    ];
+    for (const label of [source, ...cases.map(([target]) => target)]) {
+        await page.request.post('/api/blocks', { data: { title: label, label, content: '' } });
+    }
+    await openEditor(page);
+    await page.getByLabel('Open settings').click();
+    await page.getByRole('tab', { name: 'Autocomplete', exact: true }).click();
+    const toggle = page.getByLabel('Smart relative links');
+    await expect(toggle).not.toBeChecked();
+    await toggle.check();
+    await page.getByRole('button', { name: 'Save Settings' }).click();
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(source);
+    await search.press('Enter');
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    for (const [target, expected] of cases) {
+        await replaceEditorText(page, editor, '[[' + target.split('/').at(-1) + ']]');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('Control+Space');
+        const menu = page.locator('.cm-tooltip-autocomplete:not(.cm-tooltip-autocomplete-disabled)');
+        await expect(menu.locator('li')).toHaveCount(2);
+        await page.waitForTimeout(100);
+        await page.keyboard.press('ArrowDown');
+        await expect(menu.locator('.cm-link-completion-preview')).toContainText('Target to insert:' + expected);
+        await page.keyboard.press('Enter');
+        await expect(editor).toHaveText('[[' + expected + ']]');
+    }
+});

@@ -323,3 +323,111 @@ test('real files survive editing, relabeling, image moves, and an external confl
         expect(text).toContain(write.status === 200 ? `Concurrent save ${write.index}` : 'Before');
     }
 });
+
+test('watcher preserves embedded drafts across read errors, rename, and genuine deletion', async ({ page, request }) => {
+    test.setTimeout(45000);
+    const child = await (await request.post('/api/blocks', { data: {
+        title: 'Watched child', label: 'real:watch-child', content: 'Initial text'
+    } })).json();
+    const file = await notePath(child.id);
+    const renamed = path.join(workspace!, 'Finder rename.md');
+    const parent = await (await request.post('/api/blocks', { data: {
+        title: 'Watcher parent', label: 'real:watch-parent', content: '[[@real:watch-child∨]]'
+    } })).json();
+    const indexed = async () => (await (await request.get('/api/blocks?metaOnly=true')).json())
+        .some((block: { id: string }) => block.id === child.id);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(parent.label);
+    await search.press('Enter');
+    const panel = page.locator(`#block-tab-panel-${parent.id}`);
+    const editor = panel.locator('.cm-content .cm-content').first();
+    await expect(editor).toHaveText('Initial text');
+
+    // An unreadable path produces EISDIR (or a platform access error), even
+    // when tests run with privileges that bypass ordinary file permissions.
+    const parked = file + '.parked';
+    await fs.rename(file, parked);
+    try {
+        await fs.mkdir(file);
+        await expect(page.getByText(/Could not verify one note on disk/)).toBeVisible();
+        expect(await indexed()).toBe(true);
+        await expect(editor).toHaveText('Initial text');
+        await editor.fill('Draft during read failure');
+        await expect(page.getByRole('alert').filter({ hasText: 'Changes may not have been saved' })).toBeVisible();
+        await expect(editor).toHaveText('Draft during read failure');
+        expect(await fs.readFile(parked, 'utf8')).toContain('Initial text');
+    } finally {
+        await fs.rmdir(file);
+        await fs.rename(parked, file);
+    }
+    await expect(page.getByText(/Could not verify one note on disk/)).toHaveCount(0);
+    await expect(editor).toHaveText('Draft during read failure');
+    await editor.fill('Draft during read failure and recovery');
+    await expect.poll(() => fs.readFile(file, 'utf8')).toContain('Draft during read failure and recovery');
+
+    // A short gap during replacement must not generate a missing-link flash.
+    await fs.rename(file, parked);
+    await page.waitForTimeout(160);
+    await fs.rename(parked, file);
+    await page.waitForTimeout(500);
+    expect(await indexed()).toBe(true);
+    await fs.rename(file, renamed);
+    await expect.poll(async () => (await request.get(`/api/blocks/${child.id}`)).ok()).toBe(true);
+    await page.waitForTimeout(600);
+    await editor.fill('First edit after rename');
+    await editor.fill('Newest edit after rename');
+    await expect.poll(() => fs.readFile(renamed, 'utf8')).toContain('Newest edit after rename');
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Hold the write until the deletion event has reached the browser.
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route(`**/api/blocks/${child.id}`, async route => {
+        if (route.request().method() === 'PUT') await gate;
+        await route.continue();
+    });
+    const rejected = page.waitForResponse(response =>
+        response.url().endsWith('/api/blocks/' + child.id) && response.request().method() === 'PUT');
+    try {
+        await editor.fill('Unsaved local change');
+        await fs.unlink(renamed);
+        await expect.poll(indexed).toBe(false);
+        await expect(page.getByText(/deleted elsewhere/)).toBeVisible();
+        await expect(editor).toHaveText('Unsaved local change');
+    } finally { release(); }
+    expect((await rejected).status()).toBe(404);
+    const getDraft = async () => (await (await request.get('/api/recovery')).json()).drafts
+        .find((draft: { id: string }) => draft.id === child.id);
+    await expect.poll(getDraft).toMatchObject({ content: 'Unsaved local change' });
+    await expect(editor).toHaveText('Unsaved local change');
+    await expect(fs.stat(renamed)).rejects.toMatchObject({ code: 'ENOENT' });
+    // Avoid opening the draft recovery dialog in the next test's browser.
+    await page.close();
+    const draft = await getDraft();
+    expect((await request.delete(`/api/recovery/${child.id}`, {
+        data: { expectedUpdatedAt: draft.updatedAt }
+    })).ok()).toBe(true);
+});
+
+test('a saved embed becomes a missing reference only after genuine external deletion', async ({ page, request }) => {
+    const child = await (await request.post('/api/blocks', { data: {
+        title: 'Saved child', label: 'real:remove-child', content: 'Saved child text'
+    } })).json();
+    const parent = await (await request.post('/api/blocks', { data: {
+        title: 'Saved parent', label: 'real:remove-parent', content: '[[@real:remove-child∨]]'
+    } })).json();
+    const file = await notePath(child.id);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(parent.label);
+    await search.press('Enter');
+    const panel = page.locator(`#block-tab-panel-${parent.id}`);
+    await expect(panel.getByText('Saved child text', { exact: true })).toBeVisible();
+    await fs.unlink(file);
+    await expect(panel.locator('[title="Block not found"]')).toBeVisible();
+    expect((await request.get('/api/blocks/' + child.id)).status()).toBe(404);
+    expect(await fs.readFile(await notePath(parent.id), 'utf8')).toContain(parent.content);
+});

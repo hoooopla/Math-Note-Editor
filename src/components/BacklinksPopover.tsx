@@ -8,9 +8,10 @@ interface BacklinksPopoverProps {
     targetLabel: string;
     sourceIds: string[];
     onClose: () => void;
+    anchor?: { x: number; y: number };
 }
 
-export function BacklinksPopover({ targetLabel, sourceIds, onClose }: BacklinksPopoverProps) {
+export function BacklinksPopover({ targetLabel, sourceIds, onClose, anchor }: BacklinksPopoverProps) {
     const rootRef = useRef<HTMLDivElement>(null);
     const blocksById = useStore(state => state.blocksById);
     const sources = useMemo(() => {
@@ -54,7 +55,15 @@ export function BacklinksPopover({ targetLabel, sourceIds, onClose }: BacklinksP
             aria-label={`Backlinks to ${targetLabel}`}
             data-testid="backlinks-popover"
             className="absolute right-0 top-full z-50 mt-2 w-[min(24rem,calc(100vw-2rem))] isolate overflow-hidden rounded-lg border border-outline bg-surface opacity-100 text-left font-sans shadow-2xl"
-            style={{ backgroundColor: "var(--color-surface, #1a1d23)" }}
+            style={{
+                backgroundColor: "var(--color-surface, #1a1d23)",
+                ...(anchor && {
+                    position: "fixed", zIndex: 300, marginTop: 0, right: "auto",
+                    left: Math.max(8, Math.min(anchor.x, window.innerWidth - 400)),
+                    top: Math.max(8, Math.min(anchor.y, window.innerHeight - 390)),
+                    maxHeight: "calc(100vh - 16px)", overflowY: "auto"
+                })
+            }}
             onClick={event => event.stopPropagation()}
         >
             <div className="flex items-center gap-2 border-b border-outline px-3 py-2">

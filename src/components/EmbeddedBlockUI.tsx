@@ -1,6 +1,6 @@
 import { type EmbedPath, type EmbedPosition, activationKey, sourcePath, registerEmbedHost } from "../lib/editor/embed-position";
 import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from "react";
-import { createPortal } from "react-dom";
+import { EmbeddedTitleMenu, type TitleMenuAnchor } from "./EmbeddedTitleMenu";
 import { useStore, type AppState } from "../store";
 import { CodeMirrorEditor } from "./CodeMirrorEditor";
 import type { EditorView } from "@codemirror/view";
@@ -12,7 +12,7 @@ import { ExternalLink, ChevronRight, ChevronDown } from "lucide-react";
 import { describeEmbeddedPresentation } from "../lib/note-display-core.mjs";
 import { handOffEditorBoundary } from "../lib/editor/editor-boundary-registry";
 import { startCompletion } from "@codemirror/autocomplete";
-import { findActiveEmbeddedTarget } from "../lib/embedded-link-syntax";
+import { targetBounds } from "../lib/embedded-link-syntax";
 import { EMBEDDED_PREFETCH_AHEAD_SCREENS, scheduleEmbeddedBlockPrefetch, scheduleEmbeddedDescendantPrefetch } from "../lib/embedded-prefetch";
 import { effectiveMathMacros } from "../lib/math-render-settings";
 import {
@@ -169,23 +169,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
     const editorHostRef = useRef<HTMLDivElement>(null);
     const titleNavigationRef = useRef<HTMLElement>(null);
     const bodyNavigationRef = useRef<HTMLElement>(null);
-    const labelMenuRef = useRef<HTMLDivElement>(null);
-    const [labelMenu, setLabelMenu] = useState<{ x: number; y: number; copied: boolean } | null>(null);
-    useEffect(() => {
-        if (!labelMenu) return;
-        const onPointerDown = (event: PointerEvent) => {
-            if (!labelMenuRef.current?.contains(event.target as Node)) setLabelMenu(null);
-        };
-        const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key === "Escape") setLabelMenu(null);
-        };
-        document.addEventListener("pointerdown", onPointerDown, true);
-        document.addEventListener("keydown", onKeyDown, true);
-        return () => {
-            document.removeEventListener("pointerdown", onPointerDown, true);
-            document.removeEventListener("keydown", onKeyDown, true);
-        };
-    }, [labelMenu]);
+    const [labelMenu, setLabelMenu] = useState<TitleMenuAnchor | null>(null);
     const [editorPhase, setEditorPhase] = useState<EmbeddedEditorPhase>(() => initialEmbeddedEditorPhase(instanceKey));
     const editorActivated = editorPhase === "hot";
     const rendersBody = renderPart !== "title";
@@ -284,35 +268,39 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
     // leading math delimiter, punctuation mark, number, or whitespace.
     const renderedTitle = describeEmbeddedPresentation(text, parentLabel, displayTitle).displayTitle;
 
+    const editReference = () => {
+        if (!view || isReadOnly || view.state.readOnly) return;
+        const { pos, length } = stateRef;
+        if (view.state.sliceDoc(pos, pos + length) !== `[[${text}]]`) return;
+        const labelEnd = text.slice(0, targetBounds(text).end).trimEnd().length;
+        setLabelMenu(null);
+        view.focus();
+        view.dispatch({
+            selection: EditorSelection.cursor(pos + 2 + labelEnd),
+            effects: setEditorFocus.of(true),
+            scrollIntoView: true
+        });
+        startCompletion(view);
+    };
+
     if (!isLabelExisted) {
-        // An open link has separate title and body widgets. A missing target
-        // has no body, so render its correction chip only at the title.
         if (renderPart === "body") return null;
         const handleMissingClick = (event: React.MouseEvent) => {
             event.preventDefault();
             event.stopPropagation();
-            if (!view || isReadOnly) return;
-            const pos = stateRef.pos;
-            // Probe inside the target, not at the end of the Markdown token:
-            // the trailing open marker (∨) is outside the editable label.
-            const target = findActiveEmbeddedTarget(view.state.doc.toString(), pos + 2 + (text.startsWith("@") ? 1 : 0));
-            if (!target) return;
-            view.focus();
-            view.dispatch({
-                selection: EditorSelection.cursor(target.to),
-                effects: setEditorFocus.of(true),
-                scrollIntoView: true
-            });
-            startCompletion(view);
+            editReference();
         };
         return (
             <span
                 className="text-red-400 bg-red-400/10 px-1 rounded mx-1 cursor-text"
                 title={!fullLabel ? "Relative path goes above the workspace root" : "Block not found"}
                 onMouseDown={event => { event.preventDefault(); event.stopPropagation(); }}
+                data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
                 onClick={handleMissingClick}
             >
+                {keyboardSelectionEdge === "before" && inlineKeyboardCaret}
                 [[{text}]]
+                {keyboardSelectionEdge === "after" && inlineKeyboardCaret}
             </span>
         );
     }
@@ -340,26 +328,14 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
             toggleOpen();
         }
     } : {};
-    const openLabelMenu = (event: React.MouseEvent) => {
+    const openLabelMenu = (event: React.MouseEvent<HTMLElement>) => {
         event.preventDefault();
         event.stopPropagation();
-        setLabelMenu({ x: Math.max(8, Math.min(event.clientX, window.innerWidth - 328)), y: Math.max(8, Math.min(event.clientY, window.innerHeight - 120)), copied: false });
+        setLabelMenu({ x: event.clientX, y: event.clientY, title: event.currentTarget,
+            labelOnly: !event.currentTarget.hasAttribute("data-embed-nav-title") });
     };
-    const labelContextMenu = labelMenu && createPortal(
-        <div ref={labelMenuRef} role="menu" aria-label="Standout label actions" className="fixed z-[300] w-80 max-w-[calc(100vw-16px)] rounded-lg border border-outline bg-surface p-2 text-primary shadow-2xl"
-             style={{ left: labelMenu.x, top: labelMenu.y }} onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
-            <div className="mb-2 break-all px-2 font-mono text-xs text-secondary" title={fullLabel}>{fullLabel}</div>
-            <button type="button" role="menuitem" className="w-full rounded px-2 py-1.5 text-left text-sm hover:bg-outline focus:bg-outline focus:outline-none"
-                    onClick={async () => {
-                        try {
-                            await navigator.clipboard.writeText(fullLabel);
-                            setLabelMenu(current => current ? { ...current, copied: true } : null);
-                        } catch {
-                            setLabelMenu(null);
-                        }
-                    }}>{labelMenu.copied ? "Copied" : "Copy full label"}</button>
-        </div>, document.body
-    );
+    const labelContextMenu = labelMenu && <EmbeddedTitleMenu anchor={labelMenu} block={targetBlock} editReference={editReference}
+        alias={parsedEmbed.alias} readOnly={isReadOnly} view={view} position={stateRef} close={() => setLabelMenu(null)} />;
 
     // if_toggled = closed
     if (ifToggled === "closed") {
@@ -410,7 +386,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                         <div className="standout-title-content flex min-w-0 flex-1 items-center gap-2.5">
                             <div
                                 ref={titleNavigationRef as React.RefObject<HTMLDivElement>}
-                                data-embed-nav-title="true"
+                                data-embed-nav-title="true" onContextMenu={openLabelMenu}
                                 className="relative flex min-w-0 flex-1 items-center gap-1.5 [&>span]:min-w-0 [&>span]:break-words"
                                 data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
                                 data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
@@ -435,11 +411,11 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
             const emptyColor = settings?.inlineBlockTitleColorEmpty || "#FF997D";
             const underlineOpacity = settings?.inlineBlockTitleUnderlineOpacity ?? 100;
             const color = hasContent ? filledColor : emptyColor;
-            return (
+            return (<>
                 <span 
                     {...readOnlyTitleProps}
                     ref={titleNavigationRef as React.RefObject<HTMLSpanElement>}
-                    data-embed-nav-title="true"
+                    data-embed-nav-title="true" onContextMenu={openLabelMenu}
                     className="relative inline border-b-2 border-dotted cursor-pointer select-none font-semibold transition-colors opacity-90 hover:opacity-100"
                     data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
                     data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
@@ -451,7 +427,8 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     <MathTitle text={renderedTitle} />
                     {keyboardSelectionEdge === "after" && inlineKeyboardCaret}
                 </span>
-            );
+                {labelContextMenu}
+            </>);
         }
     }
 
@@ -693,7 +670,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     <span className="standout-title-content flex min-w-0 flex-1 items-center gap-2.5">
                         <span
                             ref={titleNavigationRef as React.RefObject<HTMLSpanElement>}
-                            data-embed-nav-title="true"
+                            data-embed-nav-title="true" onContextMenu={openLabelMenu}
                             data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
                             data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
                             className="relative min-w-0 flex-1 [&>span]:break-words"
@@ -748,8 +725,8 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
         return (
             <div className="w-full">
                 {title}
-                {body}
                 {labelContextMenu}
+                {body}
             </div>
         );
     } else {
@@ -763,7 +740,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
             <span
                     {...readOnlyTitleProps}
                     ref={titleNavigationRef as React.RefObject<HTMLSpanElement>}
-                    data-embed-nav-title="true"
+                    data-embed-nav-title="true" onContextMenu={openLabelMenu}
                     className="relative inline border-b-2 border-dotted cursor-pointer select-none font-semibold transition-colors opacity-90 hover:opacity-100"
                     data-embed-keyboard-selected={isKeyboardSelected ? "true" : undefined}
                     data-embed-delete-selected={isDeleteSelected ? "true" : undefined}
@@ -786,11 +763,12 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     {embeddedEditorSurface}
             </span>
         );
-        if (renderPart === "title") return title;
+        if (renderPart === "title") return <>{title}{labelContextMenu}</>;
         if (renderPart === "body") return body;
         return (
             <span className="inline align-top">
                 {title}
+                {labelContextMenu}
                 {body}
             </span>
         );

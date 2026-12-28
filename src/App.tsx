@@ -80,6 +80,7 @@ export default function App() {
     const activateTab = useStore(state => state.activateTab);
     const closeStoreTab = useStore(state => state.closeTab);
     const settings = useStore(state => state.settings);
+    const unreadableNotes = useStore(state => state.unreadableNotes);
     const syncInterrupted = useStore(state => state.syncInterrupted);
     const persistenceError = useStore(state => state.persistenceError);
     const recoveredDrafts = useStore(state => state.recoveredDrafts);
@@ -731,6 +732,11 @@ export default function App() {
                 </div>
             </div>
 
+            {unreadableNotes > 0 && backendMode === 'server' && (
+                <div role="status" className="mx-4 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
+                    Could not verify {unreadableNotes === 1 ? 'one note' : `${unreadableNotes} notes`} on disk. The editor kept the last known version. Check workspace access before reloading.
+                </div>
+            )}
             {syncInterrupted && backendMode === 'server' && !persistenceError && (
                 <div role="status" className="mx-4 mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
                     Live workspace updates are paused. Changes from other windows may be out of date.

@@ -27,6 +27,7 @@ export interface EditorSettings {
     outlineDockWidth?: number;
     inlineBlockTitleColorWithContent?: string;
     inlineBlockTitleColorEmpty?: string;
+    smartRelativeLinks?: boolean;
     inlineBlockTitleUnderlineOpacity?: number;
     inlineBlockIndentWidth?: number;
     standoutBlockTitleColorWithContent?: string;
@@ -95,6 +96,7 @@ export function createDefaultEditorSettings(macros: Record<string, string> = {})
         outlineDockWidth: 800,
         inlineBlockTitleColorWithContent: "#a8b5c2",
         inlineBlockTitleColorEmpty: "#FF997D",
+        smartRelativeLinks: false,
         inlineBlockTitleUnderlineOpacity: 100,
         inlineBlockIndentWidth: 16,
         standoutBlockTitleColorWithContent: "#a8b5c2",
