@@ -541,8 +541,7 @@ export function EmbeddedBlockUI({ text, parentLabel, visitedLabels = [], occurre
                     isReadOnly={isReadOnly}
                     isDormant={!editorActivated}
                     content={targetBlock.content}
-                    onBlur={(val) => {
-                        useStore.getState().updateBlock(targetBlock.id, { content: val });
+                    onBlur={() => {
                         void useStore.getState().flushBlock(targetBlock.id);
                     }}
                     onChange={(val, edit) => {

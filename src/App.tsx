@@ -1,3 +1,4 @@
+import { driveActivity } from './lib/drive-diagnostics';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -365,6 +366,7 @@ export default function App() {
             }
         };
         const handleVisibilityChange = () => {
+            if (useStore.getState().backendMode === 'google') driveActivity(document.hidden ? 'page-hidden' : 'page-visible');
             if (document.visibilityState === 'hidden') { flushRecoveryWritesOnExit(); void flushPendingSaves(); }
         };
 

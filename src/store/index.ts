@@ -1,4 +1,4 @@
-import { noteDriveEdit } from '../lib/drive-diagnostics';
+import { driveActivity, noteDriveEdit } from '../lib/drive-diagnostics';
 import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { api as backendApi, createDefaultEditorSettings, EditorSettings, WorkspaceBackup, parseFrontmatter, computeReferences } from './api';
@@ -1411,7 +1411,7 @@ export const useStore = create<AppState>((set, get) => ({
     if (backendApi.mode === 'google' && !dirtyBlockVersions.has(id)) noteDriveEdit(current._fileMeta?.driveFileId);
     localEditRevision += 1;
     dirtyBlockVersions.set(id, (dirtyBlockVersions.get(id) || 0) + 1);
-    scheduleBlockSave(id);
+    scheduleBlockSave(id, backendApi.mode === 'google' ? current._fileMeta?.driveFileId : undefined);
   },
   flushBlock: async (id) => {
     await flushBlockSave(id);
@@ -1881,10 +1881,12 @@ export const useStore = create<AppState>((set, get) => ({
   }
 }));
 
-function scheduleBlockSave(id: string) {
+function scheduleBlockSave(id: string, driveId?: string) {
+  if (driveId) driveActivity('autosave-scheduled', driveId);
   if (syncTimeouts[id]) clearTimeout(syncTimeouts[id]);
   syncTimeouts[id] = setTimeout(() => {
     delete syncTimeouts[id];
+    if (driveId) driveActivity('autosave-fired', driveId);
     void flushBlockSave(id);
   }, 500);
 }
@@ -1957,7 +1959,9 @@ async function flushBlockSave(id: string): Promise<void> {
       try {
         const result = await backendApi.updateBlock(id, block as BlockData);
         failedBlockSaves.delete(id);
-        useStore.setState({ persistenceError: null });
+        // Saving a different note must not dismiss an unresolved conflict.
+        const remainingFailure = failedBlockSaves.values().next();
+        useStore.setState({ persistenceError: remainingFailure.done ? null : errorMessage(remainingFailure.value) });
 
         // An acknowledged write advances the base revision even when the user
         // typed again while the request was in flight. The next save must use

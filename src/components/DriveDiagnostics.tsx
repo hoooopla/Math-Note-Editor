@@ -30,7 +30,7 @@ export function DriveDiagnostics({ compact = false }: { compact?: boolean }) {
             Enable Drive diagnostics
         </label>
         <p className="text-secondary">This browser keeps the last 1,000 events across reloads. Changes apply immediately.
-            The log includes timestamps, anonymous file numbers, versions and save outcomes. Note text, names and credentials are excluded.</p>
+            The log includes timestamps, anonymous file numbers, versions, sampled editing activity, page visibility and save outcomes. Note text, names and credentials are excluded.</p>
         <p>{count} events{since ? ' · Recording for ' + Math.max(0, Math.floor((now - since) / 60000)) + ' min' : ''}</p>
         <div className="flex flex-wrap gap-3">{download}
             <button type="button" className="rounded px-2 py-1 hover:bg-outline" onClick={() => clearLog().catch(() => setError(true))}>Clear log</button>

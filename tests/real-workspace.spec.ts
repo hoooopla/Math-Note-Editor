@@ -431,3 +431,61 @@ test('a saved embed becomes a missing reference only after genuine external dele
     expect((await request.get('/api/blocks/' + child.id)).status()).toBe(404);
     expect(await fs.readFile(await notePath(parent.id), 'utf8')).toContain(parent.content);
 });
+
+for (const mode of ['root', 'embedded', 'dirty']) {
+    test(`focused file sync preserves ${mode} editor and prevents stale blur writes`, async ({ page, request }) => {
+        const label = 'sync:' + mode;
+        const note = await (await request.post('/api/blocks', { data: {
+            title: label, label, content: 'initial body'
+        } })).json();
+        const file = await notePath(note.id);
+        if (mode === 'embedded') await request.post('/api/blocks', { data: {
+            title: 'Sync parent', label: 'sync:parent', content: '[[@sync:embedded∨]]'
+        } });
+        await page.goto('/');
+        await page.getByRole('button', { name: 'Search', exact: true }).click();
+        const search = page.getByPlaceholder('Search blocks or create new...');
+        await search.fill(mode === 'embedded' ? 'sync:parent' : label);
+        await search.press('Enter');
+        const editor = page.locator(`[data-find-label="${label}"] .cm-content`).first();
+        await expect(editor).toContainText('initial body');
+        await editor.click();
+        await page.keyboard.press('Home');
+        await page.keyboard.press('ArrowRight');
+        await expect(editor).toBeFocused();
+        const before = await page.evaluate(() => window.getSelection()?.anchorOffset);
+        let writes = 0;
+        page.on('request', req => {
+            if (req.method() === 'PUT' && req.url().endsWith('/api/blocks/' + note.id)) writes++;
+        });
+        const remote = (await fs.readFile(file, 'utf8')).replace('initial body', 'initial body from mobile');
+        if (mode === 'dirty') await editor.fill('pending local draft');
+        await fs.writeFile(file + '.incoming', remote);
+        await fs.rename(file + '.incoming', file);
+        if (mode === 'dirty') {
+            await expect(page.getByRole('alert')).toContainText('changed elsewhere');
+            await expect(editor).toContainText('pending local draft');
+        } else {
+            await expect.soft(editor).toContainText('initial body from mobile', { timeout: 3000 });
+            await expect(editor).toBeFocused();
+            expect(await page.evaluate(() => window.getSelection()?.anchorOffset)).toBe(before);
+        }
+        await editor.blur();
+        await page.waitForTimeout(700);
+        expect(await fs.readFile(file, 'utf8')).toBe(remote);
+        if (mode === 'dirty') {
+            const draft = async () => (await (await request.get('/api/recovery')).json()).drafts
+                .find((entry: { id: string }) => entry.id === note.id);
+            await expect.poll(draft).toMatchObject({ content: 'pending local draft', baseRevision: note.revision });
+            await expect(editor).toContainText('pending local draft');
+        } else {
+            expect(writes).toBe(0);
+            await editor.click();
+            await page.keyboard.type('X');
+            await editor.blur();
+            await expect.poll(async () => (await fs.readFile(file, 'utf8')).includes('X')).toBe(true);
+            expect(writes).toBe(1);
+            expect((await fs.readFile(file, 'utf8')).replace('X', '')).toBe(remote);
+        }
+    });
+}

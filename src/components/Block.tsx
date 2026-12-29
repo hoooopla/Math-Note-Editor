@@ -243,10 +243,9 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
         updateBlock(block.id, { content: val }, edit);
     }, [block.id, updateBlock]);
 
-    const handleContentBlur = useCallback((val: string) => {
-        updateBlock(block.id, { content: val });
+    const handleContentBlur = useCallback(() => {
         void flushBlock(block.id);
-    }, [block.id, flushBlock, updateBlock]);
+    }, [block.id, flushBlock]);
 
     const handleFocus = useCallback(() => {
         if (!isFocused) {

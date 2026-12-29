@@ -546,7 +546,7 @@ test('diagnostic overhead on Drive saves and editing', async ({ page }) => {
             const sample = enabled ? times.on : times.off;
             for (let i = 0; i < 50; i++) {
                 const start = performance.now();
-                view.dispatch({ changes: { from: 0, insert: 'a' } });
+                view.dispatch({ changes: { from: 0, insert: 'a' }, userEvent: 'input.type' });
                 sample.edit.push(performance.now() - start);
             }
         }
@@ -715,4 +715,42 @@ test('Drive precondition failure keeps the draft and never retries unconditional
     expect(conditions).toEqual(['"rev1"']);
     expect(drive.note()).toContain('concurrent edit');
     await expect(editor).toContainText('Draft during conflict');
+});
+
+test('Drive records sampled input stages without content and saves untagged edits before blur', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const { drive, editor } = await openDriveEditor(page);
+    await editor.focus();
+    await editor.evaluate(async el => {
+        const url = '/src/lib/drive-diagnostics.ts';
+        const log = await import(url);
+        log.setRecording(true);
+        const view = (el as any).cmTile.view;
+        el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'privateIME' }));
+        for (let i = 0; i < 5; i++) {
+            el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, data: 'privateInput', isComposing: true }));
+        }
+        el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'privateIME' }));
+        view.dispatch({ changes: { from: 0, insert: 'untagged private edit' } });
+    });
+    await expect.poll(drive.note).toContain('untagged private edit');
+    await expect(editor).toBeFocused();
+    await editor.blur();
+    const download = page.waitForEvent('download');
+    await page.evaluate(async () => {
+        const url = '/src/lib/drive-diagnostics.ts';
+        const log = await import(url);
+        document.dispatchEvent(new Event('visibilitychange'));
+        log.setRecording(false);
+        log.driveActivity('page-hidden');
+        await log.downloadLog();
+    });
+    const text = await readFile(await (await download).path(), 'utf8');
+    expect(text).not.toMatch(/private|untagged|file-1|drive-note|Original Drive content|test-token/i);
+    const kinds = JSON.parse(text).events.map((event: { kind: string }) => event.kind);
+    expect(kinds).toEqual(expect.arrayContaining(['composition-start', 'composition-end', 'editor-change',
+        'autosave-scheduled', 'autosave-fired', 'save-start', 'page-visible']));
+    expect(kinds.filter((kind: string) => kind === 'before-input')).toHaveLength(1);
+    expect(kinds).not.toContain('page-hidden');
+    expect(drive.patched()).toBe(1);
 });

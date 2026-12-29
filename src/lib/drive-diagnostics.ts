@@ -57,6 +57,7 @@ export function setRecording(enabled: boolean) {
         attempts.clear();
         firstEdits.clear();
     }
+    lastSample.clear();
     started = time;
     notify();
 }
@@ -70,6 +71,25 @@ function alias(id?: string) {
 }
 function version(value?: string) {
     return value && /^\d{1,24}$/.test(value) ? value : undefined;
+}
+
+type Activity = 'before-input' | 'editor-change' | 'composition-start' | 'composition-end'
+    | 'autosave-scheduled' | 'autosave-fired' | 'page-hidden' | 'page-visible';
+const lastSample = new Map<string, number>();
+
+// Sample frequent signals independently so a stalled stage remains visible.
+// Never pass DOM events, input data, document text or selection coordinates.
+export function driveActivity(kind: Activity, fileId?: string) {
+    if (!started || failed) return;
+    const time = Date.now();
+    const file = alias(fileId);
+    if (kind === 'before-input' || kind === 'editor-change' || kind === 'autosave-scheduled') {
+        const key = kind + file;
+        if (time - (lastSample.get(key) ?? 0) < 1000) return;
+        lastSample.set(key, time);
+    }
+    enqueue({ time, session, kind, file });
+    if (kind === 'page-hidden') flush();
 }
 
 // Keep the first edit timestamp until autosave. No storage or text processing while typing.

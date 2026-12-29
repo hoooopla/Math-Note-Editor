@@ -31,6 +31,7 @@ import { findActiveEmbeddedTarget, resolveEmbeddedLabel } from "../lib/embedded-
 import { initialLayoutHints, registerLayoutTarget, watchTabLayout } from "../lib/editor/tab-layout";
 import { scheduleEmbeddedDescendantPrefetch } from "../lib/embedded-prefetch";
 import { useStore } from "../store";
+import { driveActivity, recordingSince } from "../lib/drive-diagnostics";
 import { historyEditorKey, registerHistorySelectionReader, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelection } from '../lib/editor-history-selection';
 
 function historySelection(state: EditorState): HistorySelection {
@@ -133,7 +134,7 @@ export interface CodeMirrorEditorProps {
     blockId?: string;
     isReadOnly?: boolean;
     content: string;
-    onBlur: (val: string) => void;
+    onBlur: () => void;
     onChange?: (val: string, edit?: HistoryEditorEdit) => void;
     onUp?: (x?: number) => void;
     onDown?: (x?: number) => void;
@@ -206,7 +207,6 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
     const isProgrammaticFocusRef = useRef(false);
     const onBlurRef = useRef(onBlur);
     const onChangeRef = useRef(onChange);
-    const locallyClearedRef = useRef(false);
     const onFocusRef = useRef(onFocus);
     const onUpRef = useRef(onUp);
     const onDownRef = useRef(onDown);
@@ -520,16 +520,24 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
             }
         ]));
         
+        const recordActivity = (kind: 'before-input' | 'composition-start' | 'composition-end' | 'editor-change') => {
+            if (!blockId || !recordingSince()) return;
+            const state = useStore.getState();
+            if (state.backendMode === 'google') driveActivity(kind, state.blocksById[blockId]?._fileMeta?.driveFileId);
+        };
         const extensions = [
                 EditorState.transactionFilter.of(transaction =>
-                    transaction.docChanged && useStore.getState().historyState.busy ? [] : transaction
+                    transaction.docChanged && !transaction.annotation(Transaction.remote) && useStore.getState().historyState.busy ? [] : transaction
                 ),
                 oneDark,
                 drawSelection(),
                 dropCursor(),
                 EditorView.lineWrapping,
                 Prec.highest(EditorView.domEventHandlers({
+                    compositionstart: () => { recordActivity('composition-start'); },
+                    compositionend: () => { recordActivity('composition-end'); },
                     beforeinput: (event, view) => {
+                        recordActivity('before-input');
                         // Mobile keyboards can delete through beforeinput
                         // without sending a Backspace keydown.
                         if (event.inputType !== "deleteContentBackward" || event.isComposing ||
@@ -872,14 +880,17 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                     }
                 }),
                 EditorView.updateListener.of((update) => {
-                    const userEvent = update.transactions.map(tr => tr.annotation(Transaction.userEvent)).find(e => Boolean(e));
-                    if (update.docChanged && onChangeRef.current && userEvent) {
+                    // Some input methods and editor commands omit userEvent. Only
+                    // store-to-view transactions must be excluded from local edits.
+                    if (update.docChanged && onChangeRef.current &&
+                        update.transactions.some(tr => tr.docChanged && !tr.annotation(Transaction.remote))) {
+                        recordActivity('editor-change');
+                        const userEvent = update.transactions.find(tr => tr.docChanged)?.annotation(Transaction.userEvent) || "input";
                         const removed = update.startState.doc.length - update.state.doc.length;
                         if (userEvent.startsWith('delete') &&
                             (removed > 1 || !update.startState.selection.main.empty)) {
                             useStore.getState().separateNextEdit();
                         }
-                        locallyClearedRef.current = update.state.doc.length === 0;
                         const origin = editorOrigin();
                         onChangeRef.current(update.state.doc.toString(), origin ? {
                             origin, before: historySelection(update.startState), after: historySelection(update.state), userEvent
@@ -889,9 +900,9 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                     if (update.selectionSet && !update.docChanged && !useStore.getState().historyState.busy) {
                         useStore.getState().separateNextEdit();
                     }
-                    // Sync only when focus is lost to prevent React from re-rendering the app rapidly
+                    // Flush only. A blurred view may still show an older disk revision.
                     if (update.focusChanged && !update.view.hasFocus) {
-                        onBlurRef.current(update.state.doc.toString());
+                        onBlurRef.current();
                     }
                 }),
                 sharedEditorTheme,
@@ -1034,10 +1045,9 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
         lastReplayRevisionRef.current = replayRevision;
         if (viewRef.current) {
             const currentDoc = viewRef.current.state.doc.toString();
-            // A focused empty editor can receive newly loaded content, but a
-            // locally cleared editor must not replay a lagging content prop.
-            if (content !== currentDoc && (isHistoryReplay || !viewRef.current.hasFocus ||
-                (currentDoc === "" && !locallyClearedRef.current))) {
+            // The store protects dirty drafts. Ignore lagging React props, but
+            // let clean focused views follow disk changes using a mapped edit.
+            if (content !== currentDoc && (!blockId || useStore.getState().blocksById[blockId]?.content === content)) {
                 let start = 0;
                 while (start < currentDoc.length && start < content.length && currentDoc[start] === content[start]) {
                     start++;
@@ -1066,7 +1076,8 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 }
                 
                 viewRef.current.dispatch({
-                    changes: { 
+                    annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
+                    changes: {
                         from: start, 
                         to: endCurrent + 1, 
                         insert: content.slice(start, endContent + 1) 

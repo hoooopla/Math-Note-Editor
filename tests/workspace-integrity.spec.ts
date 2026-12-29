@@ -287,3 +287,80 @@ test('all notes search states its cap and warns when a note cannot be read', asy
     await expect(find).toContainText('results are incomplete');
     await expect(find).toContainText('No matches in readable notes');
 });
+
+test('focused sync maps selection and retains reading position without creating an edit', async ({ page, request }) => {
+    const content = 'line of text\n'.repeat(320) + 'end';
+    const note = await (await request.post('/api/blocks', { data: {
+        title: 'Scroll sync', label: 'sync:position', content
+    } })).json();
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(note.label);
+    await search.press('Enter');
+    const panel = page.locator('[role="tabpanel"][aria-hidden="false"]');
+    const editor = panel.locator('.cm-content').first();
+    await editor.evaluate(el => {
+        const view = (el as any).cmTile.view;
+        view.focus();
+        view.dispatch({ selection: { anchor: 1900, head: 1904 }, scrollIntoView: true });
+    });
+    const scroll = () => panel.evaluate(el => el.scrollTop);
+    await expect.poll(scroll).toBeGreaterThan(1000);
+    await page.waitForTimeout(300);
+    const before = await scroll();
+    const response = await request.put('/api/blocks/' + note.id, { data: {
+        baseRevision: note.revision, content: 'new ' + content
+    } });
+    expect(response.ok()).toBe(true);
+    await expect.poll(() => editor.evaluate(el => {
+        const { anchor, head } = (el as any).cmTile.view.state.selection.main;
+        return [anchor, head];
+    })).toEqual([1904, 1908]);
+    await expect(editor).toBeFocused();
+    expect(Math.abs(await scroll() - before)).toBeLessThan(5);
+});
+
+test('a successful save elsewhere leaves the conflicting note and its warning intact', async ({ page, request }) => {
+    const create = async (label: string) => (await request.post('/api/blocks', { data: {
+        title: label, label, content: 'base'
+    } })).json();
+    const first = await create('sync:competing');
+    const other = await create('sync:unrelated');
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill(first.label);
+    await search.press('Enter');
+    const editor = page.locator(`[data-find-label="${first.label}"] .cm-content`).first();
+    await expect(editor).toContainText('base');
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/api/blocks/' + first.id, async route => {
+        if (route.request().method() === 'PUT') await pending;
+        await route.continue();
+    });
+    const writing = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/' + first.id));
+    try {
+        await editor.fill('first local edit');
+        await writing;
+        await editor.fill('newest local edit');
+        const remote = await request.put('/api/blocks/' + first.id, { data: {
+            content: 'external update', baseRevision: first.revision
+        } });
+        expect(remote.ok()).toBe(true);
+    } finally { release(); }
+    const alert = page.getByRole('alert');
+    await expect(alert).toContainText('changed elsewhere');
+    await page.evaluate(async id => {
+        const url = '/src/store/index.ts';
+        const { useStore } = await import(url) as typeof import('../src/store');
+        useStore.getState().updateBlock(id, { content: 'independent change' });
+        await useStore.getState().flushBlock(id);
+    }, other.id);
+    await expect(alert).toContainText('changed elsewhere');
+    await expect(editor).toContainText('newest local edit');
+    const saved = async (id: string) => (await (await request.get('/api/blocks/' + id)).json()).content;
+    expect(await saved(first.id)).toBe('external update');
+    expect(await saved(other.id)).toBe('independent change');
+});
