@@ -88,11 +88,14 @@ function authorize(): Promise<string> {
     });
 }
 
+export class DriveContentConflict extends Error {}
+
 class DriveRequestError extends Error {
     constructor(message: string, readonly status: number) { super(message); }
 }
 
-async function driveFetch(path: string, init: RequestInit = {}) {
+async function driveFetch(path: string, init: RequestInit = {}, background = false) {
+    if (background && !accessToken) throw new Error('Reconnect Google Drive to resume updates.');
     if (!accessToken) await authorize();
     const response = await fetch(`https://www.googleapis.com${path}`, {
         ...init,
@@ -134,14 +137,14 @@ async function pickFolder(): Promise<{ id: string; name: string }> {
     });
 }
 
-async function listFilesIn(parentId: string): Promise<DriveFile[]> {
+async function listFilesIn(parentId: string, signal?: AbortSignal): Promise<DriveFile[]> {
     const files: DriveFile[] = [];
     let pageToken = '';
     do {
         const query = `'${parentId.replace(/'/g, "\\'")}' in parents and trashed = false`;
         const params = new URLSearchParams({ q: query, fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,version,sha256Checksum)', pageSize: '1000' });
         if (pageToken) params.set('pageToken', pageToken);
-        const body = await (await driveFetch(`/drive/v3/files?${params}`)).json();
+        const body = await (await driveFetch(`/drive/v3/files?${params}`, { cache: "no-store", signal }, !!signal)).json();
         files.push(...(body.files || []));
         pageToken = body.nextPageToken || '';
     } while (pageToken);
@@ -262,7 +265,12 @@ async function updateTextFile(file: DriveFile, name: string, contents: string, m
         conflict = latest.id !== file.id || !file.version || !latest.version || folder?.id !== workspace
             || !!checksumMismatch || (note && !validNote) || (changed && !(note && identical));
         driveEvent(conflict ? 'conflict' : changed ? 'version-accepted' : 'version-check', workspace, file, latest);
-        if (conflict) throw new Error(conflictMessage);
+        if (conflict) {
+            if (note && validNote && latest.id === file.id && workspace === folder?.id && latest.version) {
+                throw new DriveContentConflict(`“${name}” changed in Google Drive. Your draft is still on this device.`);
+            }
+            throw new Error(conflictMessage);
+        }
         const etag = response.headers.get('etag');
         const headers: Record<string, string> = {};
         if (etag?.startsWith('"') && etag.endsWith('"')) headers['If-Match'] = etag;
@@ -277,6 +285,7 @@ async function updateTextFile(file: DriveFile, name: string, contents: string, m
     } catch (error) {
         if (error instanceof DriveRequestError && error.status === 412) {
             driveEvent('conflict', workspace, file, undefined, 412);
+            if (mimeType === 'text/markdown') throw new DriveContentConflict('The note changed in Google Drive during upload. Your draft is still on this device.');
             throw new Error(conflictMessage);
         }
         if (!conflict) {
@@ -286,7 +295,72 @@ async function updateTextFile(file: DriveFile, name: string, contents: string, m
     }
 }
 
+// A background read must never advance the save base of an editor that
+// started typing while the response was in flight. Stage it until accepted.
+export async function readDriveSnapshot(file: DriveFile, signal?: AbortSignal) {
+    if (!file.version) throw new Error('Missing Drive revision.');
+    const workspace = folder?.id;
+    const path = `/drive/v3/files/${encodeURIComponent(file.id)}`;
+    const get = (query: string) => driveFetch(path + query, { cache: 'no-store', signal }, !!signal);
+    const text = await (await get('?alt=media')).text();
+    const latest = await (await get('?fields=id,name,version,sha256Checksum,trashed,parents')).json() as
+        DriveFile & { trashed?: boolean; parents?: string[] };
+    if (!workspace || workspace !== folder?.id || latest.id !== file.id || !latest.version ||
+        latest.trashed !== false || !latest.parents?.includes(workspace) || !/\.md$/i.test(latest.name) ||
+        latest.version !== file.version) {
+        throw new Error('The Drive file changed while loading. Try again.');
+    }
+    const { data, content } = parseFrontmatter(text);
+    const id = metadataText(data.id, file.id);
+    const fallback = latest.name.replace(/\.md$/i, '');
+    const block: BlockData = {
+        id, content, title: normalizeBlockTitle(metadataText(data.title, fallback)),
+        label: normalizeBlockLabel(metadataText(data.label, fallback)), references: computeReferences(content),
+        hasContent: !!content.trim(), revision: latest.version,
+        _fileMeta: { driveFileId: file.id, version: latest.version, fileName: latest.name }
+    };
+    return { block, file: latest };
+}
+
+export async function previewDriveConflict(block: BlockData) {
+    const id = block._fileMeta?.driveFileId;
+    if (!id) throw new Error('Missing Drive identity.');
+    const file = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(id)}?fields=id,name,version`, { cache: 'no-store' })).json() as DriveFile;
+    if (file.id !== id || !file.version) throw new Error('Cannot verify the Drive file.');
+    const snapshot = await readDriveSnapshot(file);
+    if (snapshot.block.id !== block.id) throw new Error('The note identity changed. Keep your local draft.');
+    return snapshot;
+}
+
+export function acceptDriveSnapshot(snapshot: Awaited<ReturnType<typeof readDriveSnapshot>>) {
+    const { file, block } = snapshot;
+    const current = fileByBlockId.get(block.id);
+    if (current && current.id !== file.id) throw new Error('Duplicate Drive note ID. Check the workspace.');
+    fileByBlockId.set(block.id, file);
+    driveEvent('refresh', folder?.id, current, file);
+}
+
+export function unchangedDriveNote(block: BlockData, file: DriveFile) {
+    const previous = fileByBlockId.get(block.id);
+    if (!previous || previous.id !== file.id || previous.version !== block.revision ||
+        previous.name !== file.name) return false;
+    // Metadata-only revisions do not warrant fetching the body. The save
+    // preflight still validates identity, access and the original checksum.
+    if (previous.sha256Checksum && file.sha256Checksum && /^[a-f0-9]{64}$/i.test(previous.sha256Checksum)) {
+        return previous.sha256Checksum === file.sha256Checksum;
+    }
+    return file.version === block.revision;
+}
+
+export async function listDriveNotes(signal: AbortSignal) {
+    if (!folder) return [];
+    const files = await listFilesIn(folder.id, signal);
+    return files.filter(file => file.mimeType !== FOLDER_MIME && /\.md$/i.test(file.name));
+}
+
 export const googleDriveWorkspace = {
+    get requiresSignIn() { return !accessToken; },
+    async renewSession() { await authorize(); },
     get folderName() { return folder?.name || null; },
     get folderId() { return folder?.id || null; },
     async connect(beforeSwitch?: () => Promise<void>) {

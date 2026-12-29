@@ -14,7 +14,7 @@ import { clearContentOutlineCache } from '../lib/content-outline';
 import { clearParsedLinkCache } from '../lib/embedded-link-syntax';
 import { invalidateImageAsset, resetImageResourceWorkspace } from '../lib/editor/image-resources';
 import { normalizeEditorSettings, validateEditorSettings } from '../lib/settings-validation';
-import { googleDriveWorkspace } from '../lib/google-drive-workspace';
+import { acceptDriveSnapshot, DriveContentConflict, googleDriveWorkspace, listDriveNotes, previewDriveConflict, readDriveSnapshot, unchangedDriveNote } from '../lib/google-drive-workspace';
 import { discardRecoveryDraft, getLocalRecoveryDraft, loadRecoveryDrafts, saveRecoveryDraft, type RecoveryDraft, type RecoveryWorkspace } from '../lib/draft-recovery';
 import { historyEditorKey, continuousEditorEdits, readHistorySelection, type HistoryEditorEdit, type HistoryEditorOrigin, type HistorySelectionRestore } from '../lib/editor-history-selection';
 
@@ -794,13 +794,7 @@ export const useStore = create<AppState>((set, get) => ({
     const draft = get().recoveredDrafts.find(item => item.id === id);
     if (!draft) return;
     const workspace = recoveryWorkspace(get());
-    const baseLabel = Array.from(draft.label).length < MAX_BLOCK_LABEL_LENGTH - 30 ? draft.label : `recovered:${id}`;
-    let label = `${baseLabel}/recovered`;
-    let suffix = 2;
-    while (get().blockIdByLabel[label]) label = `${baseLabel}/recovered-${suffix++}`;
-    const titleSuffix = ' (recovered)';
-    const title = `${Array.from(draft.title || 'Untitled note').slice(0, MAX_BLOCK_TITLE_LENGTH - titleSuffix.length).join('')}${titleSuffix}`;
-    const copy = await get().addBlock({ title, label, content: draft.content || '' });
+    const copy = await copyDraft(draft);
     if (!copy) return;
     try { await clearRecoveredDraft(id, draft.updatedAt, workspace); get().openBlockInTab(copy.id, true); }
     catch (error) { set({ persistenceError: errorMessage(error) }); }
@@ -1928,6 +1922,8 @@ async function refreshServerBlocks() {
 }
 
 async function flushBlockSave(id: string): Promise<void> {
+  // A later keystroke cannot resolve a known competing revision.
+  if (failedBlockSaves.get(id) instanceof DriveContentConflict) return;
   if (syncTimeouts[id]) {
     clearTimeout(syncTimeouts[id]);
     delete syncTimeouts[id];
@@ -2050,3 +2046,103 @@ useStore.subscribe((state) => {
         .catch(error => useStore.setState({ persistenceError: errorMessage(error) }));
     }, 250);
 });
+
+function copyDraft(draft: Pick<BlockData, 'id' | 'title' | 'label' | 'content'>) {
+    const baseLabel = Array.from(draft.label).length < MAX_BLOCK_LABEL_LENGTH - 30 ? draft.label : `recovered:${draft.id}`;
+    let label = `${baseLabel}/recovered`;
+    let suffix = 2;
+    while (useStore.getState().blockIdByLabel[label]) label = `${baseLabel}/recovered-${suffix++}`;
+    const titleSuffix = ' (recovered)';
+    const title = `${Array.from(draft.title || 'Untitled note').slice(0, MAX_BLOCK_TITLE_LENGTH - titleSuffix.length).join('')}${titleSuffix}`;
+    return useStore.getState().addBlock({ title, label, content: draft.content || '' });
+}
+
+export function driveConflictId() {
+  for (const [id, failure] of failedBlockSaves) {
+    if (failure instanceof DriveContentConflict) return id;
+  }
+  return null;
+}
+
+function publishDriveNotes(notes: BlockData[]) {
+  if (!notes.length) return;
+  invalidateIndexedBodies(notes.map(note => note.id));
+  useStore.setState(state => {
+    const byId = { ...state.blocksById };
+    const order = [...state.blockOrder];
+    for (const note of notes) {
+      if (!byId[note.id]) order.push(note.id);
+      byId[note.id] = note;
+    }
+    return { ...normalizeBlocks(order.map(id => byId[id])), blocksRevision: state.blocksRevision + 1 };
+  });
+}
+
+export async function refreshDriveNotes(signal: AbortSignal) {
+  const generation = workspaceGeneration;
+  const ready = () => !signal.aborted && generation === workspaceGeneration && backendApi.mode === 'google'
+    && !workspaceSwitchInProgress && !assetMoveInProgress && !useStore.getState().historyState.busy
+    && !confirmedActionInProgress && !pendingBlockLabels.size;
+  if (!ready()) return;
+  const start = useStore.getState();
+  const files = await listDriveNotes(signal);
+  if (!ready()) return;
+  const known = new Map(start.blockOrder.map(id => {
+    const block = start.blocksById[id];
+    return [block._fileMeta?.driveFileId, block] as const;
+  }));
+  const clean = (id: string) => !dirtyBlockVersions.has(id) && !blockSaveChains.has(id);
+  const changes = files.filter(file => {
+    const old = known.get(file.id);
+    return !old || (clean(old.id) && !unchangedDriveNote(old, file));
+  });
+  let incomplete = false;
+  for (let i = 0; i < changes.length && ready(); i += 4) {
+    const batch = await Promise.allSettled(changes.slice(i, i + 4).map(file => readDriveSnapshot(file, signal)));
+    if (!ready()) return;
+    const updates: BlockData[] = [];
+    for (const result of batch) {
+      if (result.status === 'rejected') { incomplete = true; continue; }
+      const { file, block } = result.value;
+      const old = known.get(file.id);
+      if (old && old.id !== block.id) { incomplete = true; continue; }
+      // Recheck after both awaits. Never replace a draft, a newly saved
+      // revision, or a note created while the folder listing was in flight.
+      if (useStore.getState().blocksById[block.id] !== old || !clean(block.id)) continue;
+      try {
+        acceptDriveSnapshot(result.value);
+        updates.push(block);
+      } catch { incomplete = true; }
+    }
+    publishDriveNotes(updates);
+  }
+  if (incomplete) throw new Error('Some Drive updates could not be verified. Retrying automatically.');
+}
+
+export async function keepBothDriveVersions(draft: BlockData, reviewed: BlockData) {
+  const workspace = recoveryWorkspace(useStore.getState());
+  const generation = workspaceGeneration;
+  const id = draft.id;
+  const unchanged = () => generation === workspaceGeneration && !workspaceSwitchInProgress &&
+    useStore.getState().blocksById[id] === draft && failedBlockSaves.get(id) instanceof DriveContentConflict;
+  if (!unchanged() || draft.content === undefined) throw new Error('Review the latest draft before continuing.');
+  const latest = await previewDriveConflict(draft);
+  if (!unchanged() || latest.block.revision !== reviewed.revision) throw new Error('A version changed. Review both versions again.');
+  const savedDraft = workspace && getLocalRecoveryDraft(workspace, id);
+  const copy = await copyDraft(draft);
+  if (!copy) throw new Error('Could not create the separate note. Your draft is still here.');
+  if (!unchanged()) throw new Error('Copy saved. Newer edits remain in your draft.');
+  acceptDriveSnapshot(latest);
+  clearTimeout(syncTimeouts[id]);
+  delete syncTimeouts[id];
+  dirtyBlockVersions.delete(id);
+  failedBlockSaves.delete(id);
+  publishDriveNotes([latest.block]);
+  const failure = failedBlockSaves.values().next();
+  useStore.setState({ persistenceError: failure.done ? null : errorMessage(failure.value) });
+  if (workspace && savedDraft) {
+    try { await discardRecoveryDraft(workspace, id, savedDraft.updatedAt); }
+    catch { useStore.setState({ persistenceError: 'Both notes were saved, but the recovery draft could not be cleared.' }); }
+  }
+  if (generation === workspaceGeneration) useStore.getState().openBlockInTab(copy.id, true);
+}

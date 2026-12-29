@@ -54,7 +54,7 @@ async function installGoogleDriveMock(
             const assetsQuery = query.includes("'assets-folder' in parents");
             const figuresQuery = query.includes("'figures-folder' in parents");
             return route.fulfill({ json: { files: [
-                ...(rootQuery ? [{ id: 'file-1', name: 'Drive Note.md', mimeType: 'text/markdown', version: remoteVersion }] : []),
+                ...(rootQuery ? [{ ...fileInfo(), mimeType: 'text/markdown' }] : []),
                 ...(nestedSettings && rootQuery ? [{ id: 'setting-folder', name: 'setting', mimeType: 'application/vnd.google-apps.folder' }] : []),
                 ...(settingsText && (nestedSettings ? settingFolderQuery : rootQuery) ? [{ id: 'settings-1', name: settingsName, mimeType: 'application/json', version: String(settingsVersion) }] : []),
                 ...(withAssets && rootQuery ? [{ id: 'assets-folder', name: 'assets', mimeType: 'application/vnd.google-apps.folder' }] : []),
@@ -753,4 +753,205 @@ test('Drive records sampled input stages without content and saves untagged edit
     expect(kinds.filter((kind: string) => kind === 'before-input')).toHaveLength(1);
     expect(kinds).not.toContain('page-hidden');
     expect(drive.patched()).toBe(1);
+});
+
+const resumeDrive = (page: Page) => page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); });
+
+test('visible Drive polling refreshes only changed files, retaining focus and selection', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    await editor.focus();
+    await editor.evaluate(el => (el as any).cmTile.view.dispatch({ selection: { anchor: 3, head: 8 } }));
+    let reads = 0, listings = 0;
+    page.on('request', request => {
+        const url = new URL(request.url());
+        if (url.pathname === '/drive/v3/files') listings++;
+        if (url.searchParams.get('alt') === 'media') reads++;
+    });
+    await resumeDrive(page);
+    await expect.poll(() => listings).toBe(1);
+    drive.setRemoteNote(note + ' desktop update');
+    await expect(editor).toContainText('desktop update', { timeout: 14500 });
+    expect(reads).toBe(1);
+    expect(listings).toBe(2);
+    expect(drive.patched()).toBe(0);
+    await expect(editor).toBeFocused();
+    expect(await editor.evaluate(el => {
+        const { anchor, head } = (el as any).cmTile.view.state.selection.main;
+        return [anchor, head];
+    })).toEqual([3, 8]);
+    await page.keyboard.type('XYZ');
+    await editor.blur();
+    await expect.poll(drive.note).toContain('OriXYZ Drive content desktop update');
+    expect(drive.patched()).toBe(1);
+});
+
+test('Drive refresh pauses while hidden, catches up on return and recovers from network errors', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    let count = 0;
+    await page.route('**/drive/v3/files?*', route => ++count === 1
+        ? route.fulfill({ status: 503 }) : route.fallback());
+    drive.setRemoteNote(note + ' from Mac');
+    await page.evaluate(() => Object.defineProperty(document, 'hidden', { value: true, configurable: true }));
+    await resumeDrive(page);
+    await page.waitForTimeout(200);
+    expect(count).toBe(0);
+    await page.evaluate(() => Reflect.deleteProperty(document, 'hidden'));
+    await resumeDrive(page);
+    await expect(page.getByText(/Drive updates delayed/)).toBeVisible();
+    await expect(editor).not.toContainText('from Mac');
+    await resumeDrive(page);
+    await expect(editor).toContainText('from Mac');
+    await expect(page.getByText(/Drive updates delayed/)).toHaveCount(0);
+    expect(drive.patched()).toBe(0);
+});
+
+test('typing during Drive refresh keeps the draft and the original save base', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    await page.route('**/drive/v3/files/file-1?alt=media', async route => {
+        reads++;
+        await gate;
+        await route.fallback();
+    });
+    drive.setRemoteNote(note + ' remote');
+    await resumeDrive(page);
+    try {
+        await expect.poll(() => reads).toBe(1);
+        await resumeDrive(page);
+        await editor.fill('pending keyboard edit');
+    } finally { release(); }
+    await expect(page.getByRole('button', { name: 'Review conflict' })).toBeVisible();
+    await expect(editor).toContainText('pending keyboard edit');
+    expect(drive.note()).toBe(note + ' remote');
+    expect(drive.patched()).toBe(0);
+    expect(reads).toBe(1);
+});
+
+test('mobile Drive review preserves both versions across cancel, further typing, remote edits and copy failure', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const { drive, editor } = await openDriveEditor(page);
+    const copies: string[] = [];
+    let fail = true;
+    await page.route('**/upload/drive/v3/files?*', async route => {
+        if (!route.request().postData()?.includes('text/markdown')) return route.fallback();
+        if (fail) return route.fulfill({ status: 503 });
+        copies.push(route.request().postData()!);
+        await route.fulfill({ json: { id: 'copy-1', name: 'copy.md', version: '1' } });
+    });
+    drive.setRemoteNote(note + ' desktop version');
+    await editor.fill('mobile draft');
+    await editor.blur();
+    const review = page.getByRole('button', { name: 'Review conflict' });
+    const dialog = page.getByRole('dialog', { name: 'Review conflict' });
+    await review.click();
+    await expect(dialog).toContainText('desktop version');
+    await expect(dialog).toContainText('mobile draft');
+    await dialog.getByText('Cancel').click();
+    await editor.fill('latest local version');
+    await editor.blur();
+    await review.click();
+    await expect(dialog).toContainText('latest local version');
+    const keep = dialog.getByRole('button', { name: 'Keep both' });
+    await expect(keep).toBeEnabled();
+    drive.setRemoteNote(note + ' newer desktop');
+    await keep.click();
+    await expect(dialog).toContainText('Review both versions again');
+    await dialog.getByText('Refresh versions').click();
+    await expect(dialog).toContainText('newer desktop');
+    await keep.click();
+    await expect(dialog).toContainText('Could not create');
+    expect(copies).toHaveLength(0);
+    fail = false;
+    await dialog.getByText('Refresh versions').click();
+    await keep.click();
+    await expect(dialog).toHaveCount(0);
+    await expect(editor).toContainText('latest local version');
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toContain('latest local version');
+    await page.getByRole('tab', { name: /^Drive Note Close/ }).click();
+    await expect(editor).toContainText('newer desktop');
+    expect(drive.patched()).toBe(0);
+    await expect(review).toHaveCount(0);
+});
+
+test('metadata-only Drive change avoids a download and a later edit still saves', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    drive.setRemoteVersion('42');
+    let downloads = 0;
+    page.on('request', request => {
+        if (request.url().includes('alt=media')) downloads++;
+    });
+    const listed = page.waitForResponse(r => new URL(r.url()).pathname === '/drive/v3/files');
+    await resumeDrive(page);
+    await listed;
+    await editor.fill('still editable');
+    await editor.blur();
+    await expect.poll(drive.note).toContain('still editable');
+    expect(downloads).toBe(0);
+    expect(drive.patched()).toBe(1);
+});
+
+test('an incoming Drive update refreshes an expanded child without changing the parent tab', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    const child = { id: 'child-file', name: 'Child.md', version: '1', parents: ['folder-1'], trashed: false };
+    let childText = '---\nid: child-id\nlabel: child\ntitle: Child\n---\nFirst child';
+    let rootDownloads = 0;
+    await page.route('**/drive/v3/files?*', route => route.fulfill({ json: { files: [
+        { id: 'file-1', name: 'Drive Note.md', version: '2' }, child
+    ] } }));
+    await page.route('**/drive/v3/files/child-file?*', route => route.request().url().includes('alt=media')
+        ? route.fulfill({ body: childText }) : route.fulfill({ json: child }));
+    page.on('request', req => { if (req.url().includes('file-1?alt=media')) rootDownloads++; });
+    drive.setRemoteNote(note + '\n[[@child∨]]');
+    await resumeDrive(page);
+    await expect(editor).toContainText('First child');
+    const before = rootDownloads;
+    child.version = '2';
+    childText = childText.replace('First child', 'Updated child');
+    await resumeDrive(page);
+    await expect(editor).toContainText('Updated child');
+    expect(rootDownloads).toBe(before);
+    expect(drive.patched()).toBe(0);
+    await expect(page.getByRole('tab', { selected: true })).toHaveCount(1);
+});
+
+test('expired Drive polling requires a user gesture and resumes without reopening the workspace', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    drive.setRemoteNote(note + ' session refreshed');
+    await page.route('**/drive/v3/files?*', route => route.fulfill({ status: 401 }), { times: 1 });
+    await resumeDrive(page);
+    await expect(page.getByText(/Drive updates paused/)).toBeVisible();
+    await page.getByRole('button', { name: 'Reconnect Drive' }).click();
+    await expect(editor).toContainText('session refreshed');
+    expect(await page.evaluate(() => (window as any).__driveRequestHadUserActivation)).toBe(true);
+    expect(drive.patched()).toBe(0);
+});
+
+test('a pending upload is never overwritten by a Drive poll', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    page.on('request', req => { if (req.url().includes('alt=media')) reads++; });
+    await page.route('**/upload/drive/v3/files/file-1?*', async route => {
+        await gate;
+        await route.fallback();
+    });
+    const upload = page.waitForRequest(req => req.method() === 'PATCH');
+    try {
+        await editor.fill('in flight');
+        await editor.blur();
+        await upload;
+        drive.setRemoteVersion('5');
+        const listed = page.waitForResponse(r => new URL(r.url()).pathname === '/drive/v3/files');
+        await resumeDrive(page);
+        await listed;
+        await editor.fill('new typing during save');
+        await editor.blur();
+    } finally { release(); }
+    await expect.poll(drive.note).toContain('new typing during save');
+    expect(reads).toBe(0);
+    expect(drive.patched()).toBe(2);
 });

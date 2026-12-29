@@ -4,10 +4,11 @@ import { driveActivity } from './lib/drive-diagnostics';
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { DriveSync } from './components/DriveSync';
 import { DriveDiagnostics } from './components/DriveDiagnostics';
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { EditorView } from "@codemirror/view";
-import { getOrderedBlocks, hasPendingWorkspaceWrites, useStore } from "./store";
+import { driveConflictId, getOrderedBlocks, hasPendingWorkspaceWrites, useStore } from "./store";
 import { preloadGoogleSignIn } from "./lib/google-drive-workspace";
 import { flushRecoveryWritesOnExit } from "./lib/draft-recovery";
 import { registerEmbeddedPanelScrollGuard } from "./lib/embedded-scroll-coordinator";
@@ -85,6 +86,7 @@ export default function App() {
     const unreadableNotes = useStore(state => state.unreadableNotes);
     const syncInterrupted = useStore(state => state.syncInterrupted);
     const persistenceError = useStore(state => state.persistenceError);
+    const conflict = useStore(() => driveConflictId());
     const recoveredDrafts = useStore(state => state.recoveredDrafts);
     const blocksById = useStore(state => state.blocksById);
     const workspaceIssues = useStore(state => state.workspaceIssues);
@@ -418,6 +420,7 @@ export default function App() {
 
     useLayoutEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.target instanceof Element && e.target.closest('dialog[open]')) return;
             if (e.key === 'Escape') {
                 if (isMacroModalOpen) closeSettings();
                 else if (isSearchModalOpen) setIsSearchModalOpen(false);
@@ -745,7 +748,8 @@ export default function App() {
                     Live workspace updates are paused. Changes from other windows may be out of date.
                 </div>
             )}
-            {persistenceError && (
+            {backendMode === 'google' && isLoaded && <DriveSync />}
+            {persistenceError && !conflict && (
                 <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
                     <span className="min-w-0 flex-auto break-words">Changes may not have been saved: {persistenceError}</span>
                     {backendMode === 'google' && <DriveDiagnostics compact />}
