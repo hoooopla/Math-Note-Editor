@@ -1,3 +1,4 @@
+import { noteDriveEdit } from '../lib/drive-diagnostics';
 import { create } from 'zustand';
 import { v4 as uuidv4 } from 'uuid';
 import { api as backendApi, createDefaultEditorSettings, EditorSettings, WorkspaceBackup, parseFrontmatter, computeReferences } from './api';
@@ -1407,6 +1408,7 @@ export const useStore = create<AppState>((set, get) => ({
           error => set({ persistenceError: `Could not save recovery draft: ${errorMessage(error)}` }));
       } catch (error) { set({ persistenceError: `Could not save recovery draft: ${errorMessage(error)}` }); }
     }
+    if (backendApi.mode === 'google' && !dirtyBlockVersions.has(id)) noteDriveEdit(current._fileMeta?.driveFileId);
     localEditRevision += 1;
     dirtyBlockVersions.set(id, (dirtyBlockVersions.get(id) || 0) + 1);
     scheduleBlockSave(id);

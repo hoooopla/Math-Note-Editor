@@ -1,3 +1,4 @@
+import { driveEvent } from './drive-diagnostics';
 import { v4 as uuidv4 } from 'uuid';
 import type { BlockData } from '../store';
 import { computeReferences, metadataText, parseFrontmatter, stringifyFrontmatter } from './block-metadata';
@@ -8,7 +9,7 @@ const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SETTINGS_NAME = '.math-note-settings.json';
 const MAX_MULTIPART_UPLOAD_BYTES = 5 * 1024 * 1024;
 
-type DriveFile = { id: string; name: string; mimeType?: string; modifiedTime?: string; version?: string };
+type DriveFile = { id: string; name: string; mimeType?: string; modifiedTime?: string; version?: string; sha256Checksum?: string };
 type TokenResponse = { access_token?: string; error?: string; error_description?: string; expires_in?: number };
 
 let accessToken = '';
@@ -87,6 +88,10 @@ function authorize(): Promise<string> {
     });
 }
 
+class DriveRequestError extends Error {
+    constructor(message: string, readonly status: number) { super(message); }
+}
+
 async function driveFetch(path: string, init: RequestInit = {}) {
     if (!accessToken) await authorize();
     const response = await fetch(`https://www.googleapis.com${path}`, {
@@ -95,11 +100,11 @@ async function driveFetch(path: string, init: RequestInit = {}) {
     });
     if (response.status === 401) {
         accessToken = '';
-        throw new Error('Google Drive authorization expired. Reconnect Google Drive and try again.');
+        throw new DriveRequestError('Google Drive authorization expired. Reconnect Google Drive and try again.', 401);
     }
     if (!response.ok) {
         const detail = await response.text();
-        throw new Error(`Google Drive request failed (${response.status})${detail ? `: ${detail}` : ''}`);
+        throw new DriveRequestError(`Google Drive request failed (${response.status})${detail ? `: ${detail}` : ''}`, response.status);
     }
     return response;
 }
@@ -134,7 +139,7 @@ async function listFilesIn(parentId: string): Promise<DriveFile[]> {
     let pageToken = '';
     do {
         const query = `'${parentId.replace(/'/g, "\\'")}' in parents and trashed = false`;
-        const params = new URLSearchParams({ q: query, fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,version)', pageSize: '1000' });
+        const params = new URLSearchParams({ q: query, fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,version,sha256Checksum)', pageSize: '1000' });
         if (pageToken) params.set('pageToken', pageToken);
         const body = await (await driveFetch(`/drive/v3/files?${params}`)).json();
         files.push(...(body.files || []));
@@ -230,22 +235,36 @@ async function createTextFile(name: string, contents: string, mimeType = 'text/m
     if (!folder) throw new Error('No Google Drive folder is connected');
     const boundary = `math-note-${uuidv4()}`;
     const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [folder.id], mimeType })}\r\n--${boundary}\r\nContent-Type: ${mimeType}; charset=UTF-8\r\n\r\n${contents}\r\n--${boundary}--`;
-    const response = await driveFetch('/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime,version', {
+    const response = await driveFetch('/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime,version,sha256Checksum', {
         method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body
     });
     return await response.json() as DriveFile;
 }
 
 async function updateTextFile(file: DriveFile, name: string, contents: string, mimeType = 'text/markdown') {
-    const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version`)).json() as DriveFile;
-    if (file.version && latest.version && file.version !== latest.version) {
-        throw new Error(`“${file.name}” changed in Google Drive. Reload the workspace before saving to avoid overwriting another edit.`);
+    const workspace = folder?.id;
+    driveEvent('save-start', workspace, file);
+    let conflict = false;
+    try {
+        const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version,sha256Checksum`)).json() as DriveFile;
+        conflict = !!file.version && !!latest.version && file.version !== latest.version;
+        driveEvent(conflict ? 'conflict' : 'version-check', workspace, file, latest);
+        if (conflict) {
+            throw new Error(`“${file.name}” changed in Google Drive. Reload the workspace before saving to avoid overwriting another edit.`);
+        }
+        const boundary = `math-note-${uuidv4()}`;
+        const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, mimeType })}\r\n--${boundary}\r\nContent-Type: ${mimeType}; charset=UTF-8\r\n\r\n${contents}\r\n--${boundary}--`;
+        const next = await (await driveFetch(`/upload/drive/v3/files/${encodeURIComponent(file.id)}?uploadType=multipart&fields=id,name,modifiedTime,version,sha256Checksum`, {
+            method: 'PATCH', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body
+        })).json() as DriveFile;
+        driveEvent('save-complete', workspace, file, next);
+        return next;
+    } catch (error) {
+        if (!conflict) {
+            driveEvent('failure', workspace, file, undefined, error instanceof DriveRequestError ? error.status : 0);
+        }
+        throw error;
     }
-    const boundary = `math-note-${uuidv4()}`;
-    const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, mimeType })}\r\n--${boundary}\r\nContent-Type: ${mimeType}; charset=UTF-8\r\n\r\n${contents}\r\n--${boundary}--`;
-    return await (await driveFetch(`/upload/drive/v3/files/${encodeURIComponent(file.id)}?uploadType=multipart&fields=id,name,modifiedTime,version`, {
-        method: 'PATCH', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body
-    })).json() as DriveFile;
 }
 
 export const googleDriveWorkspace = {
@@ -256,11 +275,13 @@ export const googleDriveWorkspace = {
         const selected = await pickFolder();
         await beforeSwitch?.();
         folder = selected;
+        driveEvent('connect', folder.id);
         fileByBlockId.clear();
         settingsFile = undefined;
         return selected;
     },
     async disconnect() {
+        driveEvent('disconnect', folder?.id);
         if (accessToken) window.google?.accounts?.oauth2?.revoke(accessToken, () => undefined);
         accessToken = ''; folder = null; fileByBlockId.clear(); settingsFile = undefined;
     },
@@ -330,8 +351,9 @@ export const googleDriveWorkspace = {
     },
     async loadBlock(id: string): Promise<BlockData | null> {
         const file = fileByBlockId.get(id); if (!file) return null;
-        const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version`)).json() as DriveFile;
+        const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version,sha256Checksum`)).json() as DriveFile;
         fileByBlockId.set(id, latest);
+        driveEvent('load', folder?.id, file, latest);
         const { data, content } = parseFrontmatter(await readText(file.id));
         return { id, title: normalizeBlockTitle(metadataText(data.title, latest.name.replace(/\.md$/i, ''))), label: normalizeBlockLabel(metadataText(data.label, latest.name.replace(/\.md$/i, ''))), content, references: computeReferences(content), revision: latest.version, _fileMeta: { driveFileId: latest.id, version: latest.version, fileName: latest.name } };
     },
@@ -339,6 +361,7 @@ export const googleDriveWorkspace = {
         const block = { id: uuidv4(), title: normalizeBlockTitle(metadataText(data.title, 'New Block')), label: normalizeBlockLabel(metadataText(data.label, 'block')), content: data.content || '' };
         const file = await createTextFile(makeInitialBlockFilename(block.title, block.id), stringifyFrontmatter({ id: block.id, title: block.title, label: block.label }, block.content));
         fileByBlockId.set(block.id, file);
+        driveEvent('create', folder?.id, file);
         return { ...block, references: computeReferences(block.content), revision: file.version, _fileMeta: { driveFileId: file.id, version: file.version, fileName: file.name } };
     },
     async restoreBlock(block: BlockData): Promise<BlockData> {
@@ -351,6 +374,7 @@ export const googleDriveWorkspace = {
             stringifyFrontmatter({ id: block.id, title: block.title, label: block.label }, block.content)
         );
         fileByBlockId.set(block.id, file);
+        driveEvent('create', folder?.id, file);
         return {
             ...block,
             hasContent: block.content.trim().length > 0,
@@ -361,6 +385,7 @@ export const googleDriveWorkspace = {
     async updateBlock(block: BlockData) {
         const file = fileByBlockId.get(block.id); if (!file) throw new Error('Google Drive file not found; reload the workspace');
         if (!block.revision || block.revision !== file.version) {
+            driveEvent('stale-revision', folder?.id, { id: file.id, version: block.revision }, file);
             throw new Error(`“${block.title}” has a newer saved version in this workspace. Your draft remains in the editor; reload before saving it.`);
         }
         const next = await updateTextFile(file, file.name, stringifyFrontmatter({ id: block.id, title: block.title, label: block.label }, block.content || ''));

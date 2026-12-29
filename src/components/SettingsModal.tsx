@@ -1,3 +1,4 @@
+import { DriveDiagnostics } from './DriveDiagnostics';
 import React, { useState, useEffect, useRef } from 'react';
 import { useStore } from '../store';
 import { X, Plus, Trash2, ArrowUp, ArrowDown, ChevronDown, Image as ImageIcon } from 'lucide-react';
@@ -49,7 +50,8 @@ const settingsTabs = [
     { id: 'macros', label: 'Math Macros' },
     { id: 'commands', label: 'Autocomplete' },
     { id: 'text', label: 'Text Autocomplete' },
-    { id: 'appearance', label: 'Appearance' }
+    { id: 'appearance', label: 'Appearance' },
+    { id: 'diagnostics', label: 'Diagnostics' }
 ] as const;
 
 type SettingsTab = typeof settingsTabs[number]['id'];
@@ -478,6 +480,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
 
                     {/* Right Content */}
                     <div id="settings-active-panel" role="tabpanel" aria-label={settingsTabs.find(tab => tab.id === activeTab)?.label} aria-labelledby={`settings-tab-${activeTab}`} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-3 space-y-6 sm:p-6">
+                        {activeTab === 'diagnostics' && <DriveDiagnostics />}
                         {activeTab === 'macros' && (
                             <div className="max-w-2xl">
                                 <h3 className="text-base font-semibold text-primary mb-1">Math Macros</h3>

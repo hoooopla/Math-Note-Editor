@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { DriveDiagnostics } from './components/DriveDiagnostics';
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { EditorView } from "@codemirror/view";
 import { getOrderedBlocks, hasPendingWorkspaceWrites, useStore } from "./store";
@@ -743,8 +744,9 @@ export default function App() {
                 </div>
             )}
             {persistenceError && (
-                <div className="mx-4 mt-3 flex items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
-                    <span>Changes may not have been saved: {persistenceError}</span>
+                <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-300" role="alert">
+                    <span className="min-w-0 flex-auto break-words">Changes may not have been saved: {persistenceError}</span>
+                    {backendMode === 'google' && <DriveDiagnostics compact />}
                     <div className="flex shrink-0 items-center gap-2">
                         <button
                             onClick={() => {

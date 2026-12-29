@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Route } from 'playwright/test';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile, readFile } from 'node:fs/promises';
 
 const note = `---\nid: drive-note\ntitle: Drive Note\nlabel: cloud/note\n---\nOriginal Drive content`;
 const imageSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>';
@@ -72,7 +72,7 @@ async function installGoogleDriveMock(
             return route.fulfill({ json: { id: 'file-1' } });
         }
         if (url.pathname === '/drive/v3/files/file-1') {
-            return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', version: remoteVersion } });
+            return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', sha256Checksum: noteText === note ? 'private-original-checksum' : 'private-edited-checksum', version: remoteVersion } });
         }
         if (url.pathname === '/drive/v3/files/settings-1' && url.searchParams.get('alt') === 'media') {
             return route.fulfill({ contentType: 'application/json', body: settingsText || '{}' });
@@ -85,7 +85,7 @@ async function installGoogleDriveMock(
             remoteVersion = String(Number(remoteVersion) + 1);
             const match = request.postData()?.match(/Content-Type: text\/markdown; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--math-note-/);
             if (match) noteText = match[1];
-            return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', version: remoteVersion } });
+            return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', sha256Checksum: noteText === note ? 'private-original-checksum' : 'private-edited-checksum', version: remoteVersion } });
         }
         if (url.pathname === '/upload/drive/v3/files' && request.method() === 'POST') {
             if (withAssets && request.postData()?.includes('"name":"new.gif"')) {
@@ -450,4 +450,176 @@ test('loads and saves settings from a Drive workspace setting folder', async ({ 
     await page.locator('input[webkitdirectory]').first().setInputFiles(viewerFolder);
     await page.getByLabel('Open settings').click();
     await expect(page.getByLabel('Current workspace')).toContainText('Read-only folder');
+});
+
+test('Drive diagnostics survive reload and export only anonymous metadata on conflict', async ({ page }) => {
+    const drive = await installGoogleDriveMock(page);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await expect(editor).toContainText('Original Drive content');
+    const settings = async () => {
+        await page.getByLabel('Open settings').click();
+        await page.getByRole('tab', { name: 'Diagnostics' }).click();
+    };
+    await settings();
+    const toggle = page.getByLabel('Enable Drive diagnostics');
+    await expect(toggle).not.toBeChecked();
+    await expect(page.getByText('0 events', { exact: true })).toBeVisible();
+    await toggle.check();
+    await page.getByLabel('Close settings').click();
+    await editor.fill('private saved text');
+    await editor.blur();
+    await expect.poll(drive.patched).toBe(1);
+    await page.reload();
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    await expect(editor).toContainText('private saved text');
+    drive.setRemoteVersion('3');
+    await editor.fill('secret local draft');
+    await editor.blur();
+    await expect(page.getByRole('alert')).toContainText('changed in Google Drive');
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download diagnostics' }).click();
+    const json = await readFile(await (await download).path(), 'utf8');
+    for (const secret of ['private saved text', 'secret local draft', 'Original Drive content', 'Drive Note', 'cloud/note',
+        'Shared Math Notes', 'file-1', 'folder-1', 'drive-note', 'test-token', 'Bearer', 'sha256Checksum', 'private-original-checksum', 'private-edited-checksum']) {
+        expect(json).not.toContain(secret);
+    }
+    expect(JSON.parse(json).events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'save-complete', driveVersion: '2' }),
+        expect.objectContaining({ kind: 'conflict', cachedVersion: '2', driveVersion: '3', comparison: 'same' })
+    ]));
+    expect(drive.patched()).toBe(1);
+    await settings();
+    await expect(toggle).toBeChecked();
+    await toggle.uncheck();
+    await page.getByRole('button', { name: 'Clear log' }).click();
+    await expect(page.getByText('0 events', { exact: true })).toBeVisible();
+});
+
+test('diagnostic overhead on Drive saves and editing', async ({ page }) => {
+    await installGoogleDriveMock(page);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await expect(editor).toContainText('Original Drive content');
+    let requests = 0;
+    page.on('request', request => {
+        if (request.url().includes('/files/file-1?')) requests++;
+    });
+    const results = await page.evaluate(async () => {
+        const url = '/src/lib/drive-diagnostics.ts';
+        const driveUrl = '/src/lib/google-drive-workspace.ts';
+        const { googleDriveWorkspace: drive } = await import(driveUrl);
+        const log = await import(url);
+        const modulePath = '/node_modules/.vite/deps/@codemirror_view.js';
+        const { EditorView } = await import(modulePath);
+        const view = EditorView.findFromDOM(document.querySelector('[role="tabpanel"][aria-hidden="false"] .cm-editor'));
+        let block = await drive.loadBlock('drive-note');
+        const times = { on: { edit: [] as number[], save: [] as number[] }, off: { edit: [] as number[], save: [] as number[] } };
+        const body = 'math notes '.repeat(5000);
+        const modes = [false, true, true, false, true, false];
+        for (const enabled of modes) {
+            log.setRecording(enabled);
+            const sample = enabled ? times.on : times.off;
+            for (let i = 0; i < 6; i++) {
+                const start = performance.now();
+                block = await drive.updateBlock({ ...block, content: body + i });
+                sample.save.push(performance.now() - start);
+            }
+        }
+        // Keep editor transactions together so debounced autosaves cannot overlap the direct API benchmark.
+        for (const enabled of modes) {
+            log.setRecording(enabled);
+            const sample = enabled ? times.on : times.off;
+            for (let i = 0; i < 50; i++) {
+                const start = performance.now();
+                view.dispatch({ changes: { from: 0, insert: 'a' } });
+                sample.edit.push(performance.now() - start);
+            }
+        }
+        return times;
+    });
+    // Initial metadata and media reads, then one version check and upload per save.
+    expect(requests).toBe(2 + 36 * 2);
+    for (const [mode, samples] of Object.entries(results)) {
+        for (const [kind, values] of Object.entries(samples)) {
+            values.sort((a,b) => a-b);
+            console.log(mode, kind, 'median ms', values[Math.floor(values.length/2)]);
+        }
+    }
+});
+
+test('diagnostics keep only 1000 events and distinguish content changes', async ({ page }) => {
+    await installGoogleDriveMock(page);
+    await page.goto('/');
+    const download = page.waitForEvent('download');
+    await page.evaluate(async () => {
+        const url = '/src/lib/drive-diagnostics.ts';
+        const log = await import(url);
+        log.setRecording(true);
+        for (let i = 0; i < 1005; i++) log.driveEvent('load', 'private', { id: 'private-file', version: String(i) });
+        log.driveEvent('conflict', 'private', { id: 'private-file', sha256Checksum: 'secret' }, { id: 'private-file', sha256Checksum: 'other' });
+        await log.downloadLog();
+    });
+    const text = await readFile(await (await download).path(), 'utf8');
+    const { events } = JSON.parse(text);
+    expect(events).toHaveLength(1000);
+    expect(events[0].cachedVersion).toBe('6');
+    expect(events.at(-1).comparison).toBe('different');
+    expect(text).not.toMatch(/secret|private-file/);
+});
+
+test('diagnostics storage failure never prevents a Drive save', async ({ page }) => {
+    const drive = await installGoogleDriveMock(page);
+    await page.addInitScript(() => {
+        const open = indexedDB.open.bind(indexedDB);
+        indexedDB.open = (name, version) => {
+            if (name === 'math-notes-drive-diagnostics') throw new Error('storage blocked');
+            return open(name, version);
+        };
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await expect(editor).toContainText('Original Drive content');
+    await page.evaluate(async () => {
+        const url = '/src/lib/drive-diagnostics.ts';
+        (await import(url)).setRecording(true);
+    });
+    await editor.fill('Still saved');
+    await editor.blur();
+    await expect.poll(drive.note).toContain('Still saved');
+    await expect.poll(() => page.evaluate(async () => {
+        const url = '/src/lib/drive-diagnostics.ts';
+        return (await import(url)).storageFailed();
+    })).toBe(true);
+});
+
+test('mobile diagnostics omit Drive error bodies and credentials', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await installGoogleDriveMock(page);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await expect(editor).toContainText('Original Drive content');
+    await page.getByRole('button', { name: 'More tools' }).click();
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByLabel('Settings section', { exact: true }).selectOption('diagnostics');
+    await page.getByLabel('Enable Drive diagnostics').check();
+    await page.getByLabel('Close settings').click();
+    await page.route('**/upload/drive/v3/files/file-1?*', route =>
+        route.fulfill({ status: 503, body: 'private server error with test-token' }));
+    await editor.fill('Private unsaved content');
+    await editor.blur();
+    const button = page.getByRole('button', { name: 'Download diagnostics' });
+    await expect(button).toBeInViewport();
+    const download = page.waitForEvent('download');
+    await button.click();
+    const text = await readFile(await (await download).path(), 'utf8');
+    expect(text).not.toMatch(/private|test-token|drive-note|cloud\/note/i);
+    expect(JSON.parse(text).events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'failure', status: 503 }),
+        expect.objectContaining({ kind: 'save-start', editedAt: expect.any(Number) })
+    ]));
 });
