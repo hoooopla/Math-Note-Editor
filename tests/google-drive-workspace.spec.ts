@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { expect, test, type Page, type Route } from 'playwright/test';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 
@@ -12,6 +13,10 @@ async function installGoogleDriveMock(
     options: { keepServerWorkspace?: boolean; failRootListing?: boolean } = {}
 ) {
     let patched = 0;
+    const metadata: Record<string, unknown> = {};
+    const fileInfo = () => ({ id: 'file-1', name: 'Drive Note.md', version: remoteVersion,
+        parents: ['folder-1'], trashed: false, capabilities: { canModifyContent: true },
+        sha256Checksum: createHash('sha256').update(noteText).digest('hex'), ...metadata });
     let remoteVersion = '1';
     let noteText = withAssets ? `${note}\n<img src="assets/figures/test-image.svg" width="2" />\n<img src="/api/assets/figures/test-image.svg" width="2" />` : note;
     let settingsText: string | null = nestedSettings ?? null;
@@ -72,7 +77,7 @@ async function installGoogleDriveMock(
             return route.fulfill({ json: { id: 'file-1' } });
         }
         if (url.pathname === '/drive/v3/files/file-1') {
-            return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', sha256Checksum: noteText === note ? 'private-original-checksum' : 'private-edited-checksum', version: remoteVersion } });
+            return route.fulfill({ json: fileInfo() });
         }
         if (url.pathname === '/drive/v3/files/settings-1' && url.searchParams.get('alt') === 'media') {
             return route.fulfill({ contentType: 'application/json', body: settingsText || '{}' });
@@ -85,7 +90,7 @@ async function installGoogleDriveMock(
             remoteVersion = String(Number(remoteVersion) + 1);
             const match = request.postData()?.match(/Content-Type: text\/markdown; charset=UTF-8\r\n\r\n([\s\S]*?)\r\n--math-note-/);
             if (match) noteText = match[1];
-            return route.fulfill({ json: { id: 'file-1', name: 'Drive Note.md', sha256Checksum: noteText === note ? 'private-original-checksum' : 'private-edited-checksum', version: remoteVersion } });
+            return route.fulfill({ json: fileInfo() });
         }
         if (url.pathname === '/upload/drive/v3/files' && request.method() === 'POST') {
             if (withAssets && request.postData()?.includes('"name":"new.gif"')) {
@@ -108,7 +113,7 @@ async function installGoogleDriveMock(
         return route.fulfill({ status: 404, body: 'Unexpected mocked Drive request' });
     });
     return {
-        patched: () => patched, settings: () => settingsText, settingsWrites: () => settingsWrites,
+        metadata, patched: () => patched, settings: () => settingsText, settingsWrites: () => settingsWrites,
         trashedNote: () => trashedNote,
         uploadedImage: () => uploadedImage,
         setRemoteVersion: (value: string) => { remoteVersion = value; },
@@ -275,7 +280,7 @@ test('stops instead of overwriting a newer Drive file', async ({ page }) => {
     const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
     await expect(editor).toContainText('Original Drive content');
 
-    drive.setRemoteVersion('2');
+    drive.setRemoteNote(note + ' remote change');
     await editor.fill('This must not overwrite the remote edit');
     await editor.blur();
 
@@ -330,7 +335,7 @@ test('Drive conflict draft survives reload and keeps the newer file when copied'
     await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
     const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
     await expect(editor).toContainText('Original Drive content');
-    drive.setRemoteVersion('2');
+    drive.setRemoteNote(note + ' remote change');
     await editor.fill('Unsent Drive draft');
     await expect(page.getByRole('alert')).toContainText('changed in Google Drive');
     await page.reload();
@@ -474,7 +479,7 @@ test('Drive diagnostics survive reload and export only anonymous metadata on con
     await page.reload();
     await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
     await expect(editor).toContainText('private saved text');
-    drive.setRemoteVersion('3');
+    drive.setRemoteNote(note + ' competing edit');
     await editor.fill('secret local draft');
     await editor.blur();
     await expect(page.getByRole('alert')).toContainText('changed in Google Drive');
@@ -482,12 +487,12 @@ test('Drive diagnostics survive reload and export only anonymous metadata on con
     await page.getByRole('button', { name: 'Download diagnostics' }).click();
     const json = await readFile(await (await download).path(), 'utf8');
     for (const secret of ['private saved text', 'secret local draft', 'Original Drive content', 'Drive Note', 'cloud/note',
-        'Shared Math Notes', 'file-1', 'folder-1', 'drive-note', 'test-token', 'Bearer', 'sha256Checksum', 'private-original-checksum', 'private-edited-checksum']) {
+        'Shared Math Notes', 'file-1', 'folder-1', 'drive-note', 'test-token', 'Bearer', 'sha256Checksum', createHash('sha256').update(drive.note()).digest('hex')]) {
         expect(json).not.toContain(secret);
     }
     expect(JSON.parse(json).events).toEqual(expect.arrayContaining([
         expect.objectContaining({ kind: 'save-complete', driveVersion: '2' }),
-        expect.objectContaining({ kind: 'conflict', cachedVersion: '2', driveVersion: '3', comparison: 'same' })
+        expect.objectContaining({ kind: 'conflict', cachedVersion: '2', driveVersion: '3', comparison: 'different' })
     ]));
     expect(drive.patched()).toBe(1);
     await settings();
@@ -503,11 +508,7 @@ test('diagnostic overhead on Drive saves and editing', async ({ page }) => {
     await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
     const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
     await expect(editor).toContainText('Original Drive content');
-    let requests = 0;
-    page.on('request', request => {
-        if (request.url().includes('/files/file-1?')) requests++;
-    });
-    const results = await page.evaluate(async () => {
+    const { results, requests } = await page.evaluate(async () => {
         const url = '/src/lib/drive-diagnostics.ts';
         const driveUrl = '/src/lib/google-drive-workspace.ts';
         const { googleDriveWorkspace: drive } = await import(driveUrl);
@@ -515,18 +516,29 @@ test('diagnostic overhead on Drive saves and editing', async ({ page }) => {
         const modulePath = '/node_modules/.vite/deps/@codemirror_view.js';
         const { EditorView } = await import(modulePath);
         const view = EditorView.findFromDOM(document.querySelector('[role="tabpanel"][aria-hidden="false"] .cm-editor'));
-        let block = await drive.loadBlock('drive-note');
         const times = { on: { edit: [] as number[], save: [] as number[] }, off: { edit: [] as number[], save: [] as number[] } };
         const body = 'math notes '.repeat(5000);
         const modes = [false, true, true, false, true, false];
-        for (const enabled of modes) {
-            log.setRecording(enabled);
-            const sample = enabled ? times.on : times.off;
-            for (let i = 0; i < 6; i++) {
-                const start = performance.now();
-                block = await drive.updateBlock({ ...block, content: body + i });
-                sample.save.push(performance.now() - start);
+        // Count only the measured saves, excluding initial reads and subsequent editor autosaves.
+        let block = await drive.loadBlock('drive-note');
+        let requests = 0;
+        const fetch = window.fetch;
+        window.fetch = (...args) => {
+            if (String(args[0]).includes('/files/file-1?')) requests++;
+            return fetch(...args);
+        };
+        try {
+            for (const enabled of modes) {
+                log.setRecording(enabled);
+                const sample = enabled ? times.on : times.off;
+                for (let i = 0; i < 6; i++) {
+                    const start = performance.now();
+                    block = await drive.updateBlock({ ...block, content: body + i });
+                    sample.save.push(performance.now() - start);
+                }
             }
+        } finally {
+            window.fetch = fetch;
         }
         // Keep editor transactions together so debounced autosaves cannot overlap the direct API benchmark.
         for (const enabled of modes) {
@@ -538,10 +550,9 @@ test('diagnostic overhead on Drive saves and editing', async ({ page }) => {
                 sample.edit.push(performance.now() - start);
             }
         }
-        return times;
+        return { results: times, requests };
     });
-    // Initial metadata and media reads, then one version check and upload per save.
-    expect(requests).toBe(2 + 36 * 2);
+    expect(requests).toBe(36 * 2);
     for (const [mode, samples] of Object.entries(results)) {
         for (const [kind, values] of Object.entries(samples)) {
             values.sort((a,b) => a-b);
@@ -622,4 +633,86 @@ test('mobile diagnostics omit Drive error bodies and credentials', async ({ page
         expect.objectContaining({ kind: 'failure', status: 503 }),
         expect.objectContaining({ kind: 'save-start', editedAt: expect.any(Number) })
     ]));
+});
+
+async function openDriveEditor(page: Page) {
+    const drive = await installGoogleDriveMock(page);
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Choose Google Drive Folder' }).click();
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await expect(editor).toContainText('Original Drive content');
+    return { drive, editor };
+}
+
+test('mobile Drive version jumps preserve renames and typing during upload', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const { drive, editor } = await openDriveEditor(page);
+    drive.setRemoteVersion('578');
+    drive.metadata.name = 'Renamed.md';
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const uploads: string[] = [];
+    await page.route('**/upload/drive/v3/files/file-1?*', async route => {
+        uploads.push(route.request().postData() || '');
+        await gate;
+        await route.fallback();
+    });
+    await editor.fill('First draft');
+    await editor.blur();
+    try {
+        await expect.poll(() => uploads.length).toBe(1);
+        await editor.fill('Second draft typed during upload');
+        await editor.blur();
+    } finally { release(); }
+    await expect.poll(drive.note).toContain('Second draft typed during upload');
+    drive.setRemoteVersion('581');
+    await editor.fill('Final draft');
+    await editor.blur();
+    await expect.poll(drive.note).toContain('Final draft');
+    expect(uploads).toHaveLength(3);
+    for (const body of uploads) expect(body).not.toContain('"name"');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('Drive version jumps require verified identity, checksum, membership and write access', async ({ page }) => {
+    const { drive } = await openDriveEditor(page);
+    drive.setRemoteVersion('2');
+    for (const fields of [{ sha256Checksum: undefined }, { sha256Checksum: 'bad' }, { id: 'other' },
+        { trashed: true }, { parents: ['other'] }, { capabilities: { canModifyContent: false } },
+        { capabilities: undefined }, { name: 'other.txt' }, { version: undefined }, { version: '1', sha256Checksum: '0'.repeat(64) }]) {
+        Object.assign(drive.metadata, fields);
+        const result = await page.evaluate(async () => {
+            const url = '/src/lib/google-drive-workspace.ts';
+            const { googleDriveWorkspace } = await import(url);
+            try {
+                await googleDriveWorkspace.updateBlock({ id: 'drive-note', revision: '1', title: 'local', label: 'local', content: 'draft' });
+                return 'saved';
+            } catch (error) { return String(error); }
+        });
+        expect(result).toContain('changed in Google Drive');
+        for (const key of Object.keys(fields)) delete drive.metadata[key];
+    }
+    expect(drive.patched()).toBe(0);
+});
+
+test('Drive precondition failure keeps the draft and never retries unconditionally', async ({ page }) => {
+    const { drive, editor } = await openDriveEditor(page);
+    await page.route('**/drive/v3/files/file-1?*', async route => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        await route.fulfill({ headers: { etag: '"rev1"', 'access-control-expose-headers': 'etag' },
+            json: { id: 'file-1', name: 'Drive Note.md', version: '1', parents: ['folder-1'], trashed: false,
+                capabilities: { canModifyContent: true } } });
+    });
+    const conditions: (string | undefined)[] = [];
+    await page.route('**/upload/drive/v3/files/file-1?*', async route => {
+        conditions.push(route.request().headers()['if-match']);
+        drive.setRemoteNote(note + ' concurrent edit');
+        await route.fulfill({ status: 412 });
+    });
+    await editor.fill('Draft during conflict');
+    await editor.blur();
+    await expect(page.getByRole('alert')).toContainText('changed in Google Drive');
+    expect(conditions).toEqual(['"rev1"']);
+    expect(drive.note()).toContain('concurrent edit');
+    await expect(editor).toContainText('Draft during conflict');
 });

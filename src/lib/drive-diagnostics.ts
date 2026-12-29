@@ -62,7 +62,7 @@ export function setRecording(enabled: boolean) {
 }
 
 type Metadata = { id: string; version?: string; modifiedTime?: string; sha256Checksum?: string };
-type EventKind = 'connect' | 'disconnect' | 'load' | 'save-start' | 'version-check' | 'conflict' | 'save-complete' | 'failure' | 'stale-revision' | 'create';
+type EventKind = 'connect' | 'disconnect' | 'load' | 'save-start' | 'version-check' | 'version-accepted' | 'conflict' | 'save-complete' | 'failure' | 'stale-revision' | 'create';
 function alias(id?: string) {
     if (!id) return undefined;
     if (!aliases.has(id)) aliases.set(id, aliases.size + 1);

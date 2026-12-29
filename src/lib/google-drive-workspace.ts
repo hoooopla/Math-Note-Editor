@@ -244,22 +244,41 @@ async function createTextFile(name: string, contents: string, mimeType = 'text/m
 async function updateTextFile(file: DriveFile, name: string, contents: string, mimeType = 'text/markdown') {
     const workspace = folder?.id;
     driveEvent('save-start', workspace, file);
+    const conflictMessage = `“${name}” changed in Google Drive. Reload the workspace before saving to avoid overwriting another edit.`;
     let conflict = false;
     try {
-        const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version,sha256Checksum`)).json() as DriveFile;
-        conflict = !!file.version && !!latest.version && file.version !== latest.version;
-        driveEvent(conflict ? 'conflict' : 'version-check', workspace, file, latest);
-        if (conflict) {
-            throw new Error(`“${file.name}” changed in Google Drive. Reload the workspace before saving to avoid overwriting another edit.`);
-        }
+        const response = await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version,sha256Checksum,trashed,parents,capabilities(canModifyContent)`, { cache: 'no-store' });
+        const latest = await response.json() as DriveFile & {
+            trashed?: boolean; parents?: string[]; capabilities?: { canModifyContent?: boolean };
+        };
+        const note = mimeType === 'text/markdown';
+        const changed = file.version !== latest.version;
+        // Only relax the remote version check for identical bytes in the same workspace.
+        const identical = !!file.sha256Checksum && /^[a-f0-9]{64}$/i.test(file.sha256Checksum)
+            && file.sha256Checksum === latest.sha256Checksum;
+        const checksumMismatch = file.sha256Checksum && latest.sha256Checksum && !identical;
+        const validNote = workspace && latest.parents?.includes(workspace) && /\.md$/i.test(latest.name)
+            && latest.trashed === false && latest.capabilities?.canModifyContent === true;
+        conflict = latest.id !== file.id || !file.version || !latest.version || folder?.id !== workspace
+            || !!checksumMismatch || (note && !validNote) || (changed && !(note && identical));
+        driveEvent(conflict ? 'conflict' : changed ? 'version-accepted' : 'version-check', workspace, file, latest);
+        if (conflict) throw new Error(conflictMessage);
+        const etag = response.headers.get('etag');
+        const headers: Record<string, string> = {};
+        if (etag?.startsWith('"') && etag.endsWith('"')) headers['If-Match'] = etag;
+        // A content save must not undo an external rename.
         const boundary = `math-note-${uuidv4()}`;
-        const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, mimeType })}\r\n--${boundary}\r\nContent-Type: ${mimeType}; charset=UTF-8\r\n\r\n${contents}\r\n--${boundary}--`;
+        const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--${boundary}\r\nContent-Type: ${mimeType}; charset=UTF-8\r\n\r\n${contents}\r\n--${boundary}--`;
         const next = await (await driveFetch(`/upload/drive/v3/files/${encodeURIComponent(file.id)}?uploadType=multipart&fields=id,name,modifiedTime,version,sha256Checksum`, {
-            method: 'PATCH', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body
+            method: 'PATCH', headers: { ...headers, 'Content-Type': `multipart/related; boundary=${boundary}` }, body
         })).json() as DriveFile;
         driveEvent('save-complete', workspace, file, next);
         return next;
     } catch (error) {
+        if (error instanceof DriveRequestError && error.status === 412) {
+            driveEvent('conflict', workspace, file, undefined, 412);
+            throw new Error(conflictMessage);
+        }
         if (!conflict) {
             driveEvent('failure', workspace, file, undefined, error instanceof DriveRequestError ? error.status : 0);
         }
@@ -352,9 +371,13 @@ export const googleDriveWorkspace = {
     async loadBlock(id: string): Promise<BlockData | null> {
         const file = fileByBlockId.get(id); if (!file) return null;
         const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version,sha256Checksum`)).json() as DriveFile;
+        const { data, content } = parseFrontmatter(await readText(file.id));
+        const current = fileByBlockId.get(id);
+        if (latest.id !== file.id || current?.id !== file.id || (current !== file && current.version !== latest.version)) {
+            throw new Error('Drive note changed while loading. Please reload.');
+        }
         fileByBlockId.set(id, latest);
         driveEvent('load', folder?.id, file, latest);
-        const { data, content } = parseFrontmatter(await readText(file.id));
         return { id, title: normalizeBlockTitle(metadataText(data.title, latest.name.replace(/\.md$/i, ''))), label: normalizeBlockLabel(metadataText(data.label, latest.name.replace(/\.md$/i, ''))), content, references: computeReferences(content), revision: latest.version, _fileMeta: { driveFileId: latest.id, version: latest.version, fileName: latest.name } };
     },
     async addBlock(data: Partial<BlockData>) {
@@ -384,7 +407,7 @@ export const googleDriveWorkspace = {
     },
     async updateBlock(block: BlockData) {
         const file = fileByBlockId.get(block.id); if (!file) throw new Error('Google Drive file not found; reload the workspace');
-        if (!block.revision || block.revision !== file.version) {
+        if (!block.revision || block.revision !== file.version || (block._fileMeta?.driveFileId && block._fileMeta.driveFileId !== file.id)) {
             driveEvent('stale-revision', folder?.id, { id: file.id, version: block.revision }, file);
             throw new Error(`“${block.title}” has a newer saved version in this workspace. Your draft remains in the editor; reload before saving it.`);
         }
