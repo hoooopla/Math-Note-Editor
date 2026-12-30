@@ -414,3 +414,46 @@ test('shows one circular-reference marker in an explanation', async ({ page }) =
     await page.locator('.cm-math-explanation-trigger').first().click();
     await expect(page.locator('.math-explanation-popover [title="Circular embedding detected"]')).toHaveCount(1);
 });
+
+test('text explanations isolate nested prose, math and embedded notes', async ({ page, request }) => {
+    await request.post('/api/blocks', { data: { title: 'Cover lemma', label: 'cover:lemma', content: 'Nested lemma body' } });
+    await page.goto('/');
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await expect(editor).toBeVisible();
+    await editor.fill(String.raw`A \tooltip{compact $M$}{Every \tooltip{cover}{Inner $x$} has a finite subcover.
+See [[cover:lemma]] and \[a \tooltip{=}{By symmetry} b\]} space.`);
+    await expect(editor.locator('.cm-text-explanation')).toHaveCount(1);
+    await expect(editor.locator('.katex')).toHaveCount(1);
+    await expect(editor).not.toContainText('subcover');
+    await editor.locator('.cm-text-explanation').click();
+    const cards = page.locator('.math-explanation-popover');
+    await expect(cards).toContainText('finite subcover');
+    await cards.locator('.cm-text-explanation').click();
+    await expect(cards.nth(1)).toContainText('Inner');
+    await page.keyboard.press('Escape');
+    await expect(cards).toHaveCount(1);
+    await cards.locator('[data-math-tooltip-id]').first().click();
+    await expect(cards.nth(1)).toContainText('By symmetry');
+    await page.keyboard.press('Escape');
+    await cards.getByText('Cover lemma').click();
+    await expect(cards).toContainText('Nested lemma body');
+    await expect(cards.locator('.embedded-editor-live .cm-content').first()).toHaveAttribute('contenteditable', 'false');
+});
+
+test('text explanations reveal source for editing and leave incomplete commands alone', async ({ page }) => {
+    await page.goto('/');
+    const editor = page.locator('[role="tabpanel"][aria-hidden="false"] .cm-content').first();
+    await expect(editor).toBeVisible();
+    await editor.fill(String.raw`A \tooltip{term}{reason}`);
+    const button = editor.locator('.cm-text-explanation');
+    await expect(button).toBeVisible();
+    await page.keyboard.press('ArrowLeft');
+    await expect(editor).toContainText('reason');
+    await page.keyboard.insertText('!');
+    await page.keyboard.press('ArrowRight');
+    await button.press('Enter');
+    await expect(page.locator('.math-explanation-popover')).toContainText('reason!');
+    await page.keyboard.press('Escape');
+    await editor.fill(String.raw`A \\tooltip{escaped}{literal} \tooltip{unfinished}{`);
+    await expect(button).toHaveCount(0);
+});

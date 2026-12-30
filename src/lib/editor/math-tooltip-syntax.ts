@@ -71,7 +71,7 @@ export function tooltipCompletionContext(source: string, position: number, from 
 }
 
 /** Find complete commands only. Source positions stay valid in the editor. */
-export function parseMathExplanations(source: string): MathExplanation[] {
+export function parseMathExplanations(source: string, { includeEmptyTrigger = false } = {}): MathExplanation[] {
     const found: MathExplanation[] = [];
     for (let at = 0; at < source.length; at++) {
         if (!source.startsWith("\\tooltip", at) || escaped(source, at) || /[A-Za-z]/.test(source[at + 8] || "")) continue;
@@ -82,7 +82,7 @@ export function parseMathExplanations(source: string): MathExplanation[] {
         next = math.end;
         while (/[ \t]/.test(source[next] || "")) next++;
         const content = argument(source, next);
-        if (!content || !source.slice(math.from, math.to).trim()) continue;
+        if (!content || (!includeEmptyTrigger && !source.slice(math.from, math.to).trim())) continue;
         found.push({ from: at, to: content.end, math: source.slice(math.from, math.to),
             content: source.slice(content.from, content.to), contentFrom: content.from, contentTo: content.to });
         at = content.end - 1;

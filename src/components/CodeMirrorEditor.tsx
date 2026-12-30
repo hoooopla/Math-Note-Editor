@@ -1,3 +1,4 @@
+import { parseMathExplanations } from '../lib/editor/math-tooltip-syntax';
 import { type EmbedPath, sourcePath, watchSourcePath } from "../lib/editor/embed-position";
 import { registerExplanation, disposeExplanation, type ExplanationFocus } from '../lib/math-explanation-focus';
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -12,7 +13,7 @@ import { indentLines, proseIndentation } from "../lib/editor/line-indentation";
 import { headingFolding, toggleCurrentHeading, enterFoldedHeading } from "../lib/editor/heading-fold";
 import { foldState, foldedRanges, unfoldEffect } from "@codemirror/language";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { defaultKeymap, cursorLineStart, cursorLineEnd, selectLineStart, selectLineEnd } from "@codemirror/commands";
+import { history, historyKeymap, defaultKeymap, cursorLineStart, cursorLineEnd, selectLineStart, selectLineEnd } from "@codemirror/commands";
 import { setEmbeddedObjectSelection } from "../lib/editor/embedded-object-selection";
 import { mathPlugin, livePreviewMacros, editorFocusField, setEditorFocus, parsedRangesField, blockMathDecorationField, mathTooltipField, autoClosingDollarField, updateAutoClosingDollar, isDollarEscaped } from "../lib/editor/katex-plugin";
 import { findHighlightField } from "../lib/editor/find-highlight";
@@ -130,7 +131,14 @@ useStore.subscribe((state, previousState) => {
     if (state.openTabs !== previousState.openTabs) trimEditorStateCache();
 });
 
+export interface ExplanationSource {
+    apply: (next: string) => void;
+    finish: () => void;
+}
+
 export interface CodeMirrorEditorProps {
+    explanationSource?: ExplanationSource;
+    explanationDraft?: boolean;
     blockId?: string;
     isReadOnly?: boolean;
     content: string;
@@ -156,12 +164,14 @@ export interface CodeMirrorEditorProps {
     findRoot?: boolean;
 }
 
-export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChange, onUp, onDown, isFocused, macros, focusDirection, focusX, focusRequestKey, stateCacheKey, stateCacheGroup, isDormant = false, onFocus, parentLabel, visitedLabels, occurrencePath, onEsc, onImagePaste, onReady, findRoot = false }: CodeMirrorEditorProps) {
+export function CodeMirrorEditor({ explanationSource, explanationDraft, blockId, isReadOnly, content, onBlur, onChange, onUp, onDown, isFocused, macros, focusDirection, focusX, focusRequestKey, stateCacheKey, stateCacheGroup, isDormant = false, onFocus, parentLabel, visitedLabels, occurrencePath, onEsc, onImagePaste, onReady, findRoot = false }: CodeMirrorEditorProps) {
     const replayRevision = useStore(state => state.historyState.replayRevision);
     const historyBusy = useStore(state => state.historyState.busy);
     const selectionRestore = useStore(state => state.historyState.selectionRestore);
     const lastReplayRevisionRef = useRef(replayRevision);
     const containerRef = useRef<HTMLDivElement>(null);
+    const sourceRef = useRef(explanationSource);
+    sourceRef.current = explanationSource;
     const explanationFocusRef = useRef<ExplanationFocus | null>(null);
     const [openExplanation, setOpenExplanation] = useState<OpenExplanation | null>(null);
     const openExplanationRef = useRef<OpenExplanation | null>(null);
@@ -191,7 +201,53 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 });
             explanationFocusRef.current = focus;
             openExplanationRef.current = explanation;
-            setOpenExplanation({ ...explanation, focus });
+            const view = viewRef.current;
+            const parent = sourceRef.current;
+            let source: ExplanationSource | undefined;
+            if (view && (parent || (blockId && !view.state.readOnly && !useStore.getState().viewOnlyBlocks[blockId] && !explanationDraft))) {
+                const doc = view.state.doc;
+                const range = view.state.field(parsedRangesField).find(r => r.from === explanation.start &&
+                    (r.type === 'textTooltip' || r.type === 'inlineMath' || r.type === 'blockMath'));
+                const item = range && parseMathExplanations(doc.sliceString(range.from, range.to))[explanation.index];
+                if (item && item.content === explanation.content && item.math === explanation.math) {
+                    const from = explanation.start + item.contentFrom;
+                    const to = explanation.start + item.contentTo;
+                    let expected = doc;
+                    let end = to;
+                    let started = false;
+                    source = {
+                        finish() {
+                            if (parent) return parent.finish();
+                            if (started && blockId) {
+                                const store = useStore.getState();
+                                store.separateNextEdit();
+                                void store.flushBlock(blockId);
+                            }
+                        },
+                        apply(next) {
+                            const store = useStore.getState();
+                            if (view.state.doc !== expected || !view.dom.isConnected || store.historyState.busy ||
+                                (!parent && (!blockId || view.state.readOnly || store.viewOnlyBlocks[blockId] ||
+                                    store.blocksById[blockId]?.content?.replace(/\r\n?/g, '\n') !== expected.toString()))) {
+                                throw new Error('The note changed or is locked. Copy your draft before reopening.');
+                            }
+                            if (range?.type === 'inlineMath' && next.includes('\n')) {
+                                throw new Error('Keep inline math on one line to resume saving.');
+                            }
+                            if (parent) {
+                                parent.apply(doc.sliceString(0, from) + next + doc.sliceString(to));
+                                return;
+                            }
+                            if (!started) store.separateNextEdit();
+                            view.dispatch({ changes: { from, to: end, insert: next }, userEvent: 'input.explanation' });
+                            started = true;
+                            expected = view.state.doc;
+                            end = from + next.length;
+                        }
+                    };
+                }
+            }
+            setOpenExplanation({ ...explanation, focus, source });
         };
         const dismiss = () => closeExplanation();
         host.addEventListener('math-explanation-open', open);
@@ -202,7 +258,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
             host.removeEventListener('math-explanation-open', open);
             window.removeEventListener('math-explanation-dismiss', dismiss);
         };
-    }, [closeExplanation]);
+    }, [closeExplanation, blockId, explanationDraft]);
     const viewRef = useRef<EditorView | null>(null);
     const isProgrammaticFocusRef = useRef(false);
     const onBlurRef = useRef(onBlur);
@@ -674,6 +730,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 autoClosingDollarField,
                 parsedRangesField,
                 blockMathDecorationField,
+                ...(explanationDraft ? [history(), keymap.of(historyKeymap)] : []),
                 mathTooltipField,
                 mathPlugin,
                 parsedLinksField,

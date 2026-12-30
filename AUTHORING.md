@@ -74,6 +74,7 @@ Keep formatting delimiters tight against the text. Use blank lines between secti
 - Display math uses `\[...\]` and can span lines. Use these delimiters instead of `$$`. Keep TeX backslashes single in the file except for actual row breaks.
 - Math protects subscripts and other TeX punctuation from prose formatting. For example, `_the point $x_i$_` underlines the phrase while preserving the subscript.
 - Use KaTeX-supported commands and environments. Workspace macros depend on Settings. Prefer built-ins for shared notes or list required macros alongside the workspace. Do not assume a full LaTeX installation.
+- In prose, use `\tooltip{compact $M$}{Every open cover has a finite subcover.}`. Keep the term on one line. Click the term and choose the pencil to edit its explanation. Valid edits autosave. Close with Escape or ×. Balance braces to resume paused saves. Move the cursor inside the term to edit the full command.
 - `\tooltip{symbol}{explanation}` makes a clickable symbol. Balance both groups. The second group can contain prose, math with its own delimiters, nested explanations and block references. Check their targets in context. An error preview may render only part of a formula.
 
 ```tex

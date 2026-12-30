@@ -149,6 +149,7 @@ export default function App() {
             }
             if (event.isComposing || store.historyRequest || store.actionRequest) return;
             const target = event.target instanceof HTMLElement ? event.target : null;
+            if (target?.closest("[data-explanation-draft]") && !target.closest("[data-source-id]")) return;
             // Keep native undo within ordinary form fields, including search and metadata inputs.
             if (target?.closest('input, textarea, select, [contenteditable="true"]') && !target.closest('.cm-content')) return;
             const undo = shortcutMatches(event, 'mod+z');

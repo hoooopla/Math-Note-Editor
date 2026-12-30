@@ -44,6 +44,7 @@ function keydown(event: KeyboardEvent) {
     // A modal opened above an explanation owns its own keys.
     const modal = active.closest('[role="dialog"][aria-modal="true"]');
     if (modal && !top.card?.contains(modal)) return;
+    if (active.closest('[data-explanation-draft]')) return;
     const cardEntry = inCard(active);
     const editingOutside = !cardEntry && active.matches('input, textarea, select, [contenteditable="true"]');
     if (event.key === 'Escape' && !editingOutside) {
@@ -71,6 +72,14 @@ function pointerdown() { for (const entry of entries) entry.pendingFocus = false
 function focusin(event: FocusEvent) {
     for (const entry of entries) if (!entry.card && event.target !== entry.target) entry.pendingFocus = false;
 }
+// Keep the parent chain mounted if an external refresh removes an anchor
+// while a draft is open. Apply still verifies the original document.
+export function hasExplanationDraft(target: HTMLElement): boolean {
+    const item = entries.find(entry => entry.target === target);
+    return !!item?.card && (!!item.card.querySelector('[data-explanation-draft]') ||
+        entries.some(child => item.card!.contains(child.target) && hasExplanationDraft(child.target)));
+}
+
 let observer: MutationObserver | null = null;
 function watch() {
     if (entries.length !== 1) return;
@@ -78,7 +87,7 @@ function watch() {
     document.addEventListener('pointerdown', pointerdown, true);
     document.addEventListener('focusin', focusin, true);
     observer = new MutationObserver(() => {
-        for (const entry of [...entries].reverse()) if (!entry.target.isConnected) {
+        for (const entry of [...entries].reverse()) if (!entry.target.isConnected && !hasExplanationDraft(entry.target)) {
             const active = document.activeElement;
             entry.close(entry.keyboard && (ownsFocus(entry, active) || active === document.body));
         }

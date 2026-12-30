@@ -559,7 +559,7 @@ export function clearEmbeddedVisualMove(view: EditorView) {
 
 function mathRangesForEmbeddedLinks(state: import("@codemirror/state").EditorState) {
     return state.field(parsedRangesField, false)?.filter(range =>
-        range.type === "inlineMath" || range.type === "blockMath"
+        range.type === "inlineMath" || range.type === "blockMath" || range.type === "textTooltip"
     ) ?? [];
 }
 

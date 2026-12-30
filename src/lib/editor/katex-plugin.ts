@@ -4,7 +4,7 @@ import katex from "katex";
 import { isTikzMath, parseTikzMath, renderTikzDiagram } from "./tikz-cd-renderer";
 import { mathRenderDiagnostic, renderMathError } from "./math-render-error";
 import { recoveryCandidates, RecoveryRange } from "./math-recovery";
-import { maskMathExplanations, prepareExplainedMath } from "./math-tooltip-syntax";
+import { parseMathExplanations, maskMathExplanations, prepareExplainedMath } from "./math-tooltip-syntax";
 import "katex/dist/katex.min.css"; 
 import { findHighlightField, findHighlightOverlaps, setFindHighlight } from "./find-highlight";
 
@@ -62,7 +62,8 @@ export interface ParsedRange {
     from: number;
     to: number;
     text: string;
-    type: "blockMath" | "inlineMath" | "bold" | "italic" | "underline" | "list" | "quote" | "link";
+    explanation?: string;
+    type: "textTooltip" | "blockMath" | "inlineMath" | "bold" | "italic" | "underline" | "list" | "quote" | "link";
     url?: string;
     labelFrom?: number;
     labelTo?: number;
@@ -290,6 +291,17 @@ export function parseRanges(doc: string, autoClosingDollars: ReadonlySet<number>
         }
     }
 
+    if (doc.includes("\\tooltip")) {
+        for (const item of parseMathExplanations(doc, { includeEmptyTrigger: true })) {
+            if (item.math.includes("\n") || ranges.some(r =>
+                (r.type === "inlineMath" || r.type === "blockMath") && r.from <= item.from && item.from < r.to)) continue;
+            // The popup owns the contents, including its display widgets.
+            for (let i = ranges.length - 1; i >= 0; i--) {
+                if (ranges[i].from >= item.from && ranges[i].to <= item.to) ranges.splice(i, 1);
+            }
+            ranges.push({ from: item.from, to: item.to, type: "textTooltip", text: item.math, explanation: item.content });
+        }
+    }
     ranges.sort((a, b) => a.from - b.from);
     return ranges;
 }
@@ -316,7 +328,10 @@ function mergeRegions(regions: ChangedRegion[]) {
 function updateParsedRanges(value: ParsedRange[], tr: Transaction): ParsedRange[] {
     const oldRegions: ChangedRegion[] = [];
     const newRegions: ChangedRegion[] = [];
+    let changedBraces = false;
     tr.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+        changedBraces ||= /[{}]/.test(tr.state.doc.sliceString(fromB, toB)) ||
+            /[{}]/.test(tr.startState.doc.sliceString(fromA, toA));
         const oldStart = tr.startState.doc.lineAt(fromA);
         const oldEnd = tr.startState.doc.lineAt(Math.min(tr.startState.doc.length, toA));
         const newStart = tr.state.doc.lineAt(fromB);
@@ -331,7 +346,9 @@ function updateParsedRanges(value: ParsedRange[], tr: Transaction): ParsedRange[
     // inside an existing display formula only need its complete source range.
     const touchesBlockDelimiter = oldRegions.some(region => containsBlockMathDelimiter(tr.startState.doc.sliceString(region.from, region.to))) ||
         newRegions.some(region => containsBlockMathDelimiter(tr.state.doc.sliceString(region.from, region.to)));
-    if (touchesBlockDelimiter) {
+    if (touchesBlockDelimiter || (tr.state.doc.lines > 1 &&
+        changedBraces &&
+        tr.state.doc.toString().includes("\\tooltip"))) {
         return parseRanges(tr.state.doc.toString(), tr.state.field(autoClosingDollarField));
     }
     // Expand transitively: another formula may share the boundary line.
@@ -340,7 +357,7 @@ function updateParsedRanges(value: ParsedRange[], tr: Transaction): ParsedRange[
     while (expanded) {
         expanded = false;
         for (const range of value) {
-            if (range.type !== "blockMath" || included.has(range) || !oldRegions.some(region => overlaps(range, region))) continue;
+            if ((range.type !== "blockMath" && range.type !== "textTooltip") || included.has(range) || !oldRegions.some(region => overlaps(range, region))) continue;
             included.add(range);
             const from = tr.startState.doc.lineAt(range.from).from;
             const to = tr.startState.doc.lineAt(range.to).to;
@@ -850,7 +867,8 @@ class MathWidget extends WidgetType {
                         const explanation = byId.get(target.dataset.mathTooltipId || '');
                         if (!explanation) return;
                         view.dom.dispatchEvent(new CustomEvent('math-explanation-open', {
-                            detail: { target, content: explanation.content, math: explanation.math, keyboard }, bubbles: true
+                            detail: { target, content: explanation.content, math: explanation.math, keyboard,
+                                start: view.posAtDOM(span), index: prepared.explanations.indexOf(explanation) }, bubbles: true
                         }));
                     };
                     let hoveredTarget: HTMLElement | null = null;
@@ -1124,6 +1142,36 @@ function decorationSet(entries: DecorationEntry[]) {
     return Decoration.set(entries.map(entry => entry.deco.range(entry.from, entry.to)), true);
 }
 
+class TextExplanationWidget extends WidgetType {
+    constructor(readonly term: string, readonly content: string, readonly macros: Record<string, string>) { super(); }
+    eq(other: TextExplanationWidget) {
+        return this.term === other.term && this.content === other.content && this.macros === other.macros;
+    }
+    toDOM(view: EditorView) {
+        const target = document.createElement("button");
+        target.type = "button";
+        target.className = "cm-text-explanation cm-math-explanation-trigger cm-math-explanation-indicator";
+        target.setAttribute("aria-label", "Explain " + this.term);
+        target.setAttribute("aria-haspopup", "dialog");
+        target.setAttribute("aria-expanded", "false");
+        let pos = 0;
+        for (const r of parseRanges(this.term)) {
+            if (r.type !== "inlineMath" || !r.text) continue;
+            target.append(this.term.slice(pos, r.from), prepareMathElement(r.text, false, this.macros));
+            pos = r.to;
+        }
+        target.append(this.term.slice(pos));
+        target.onmousedown = event => { event.preventDefault(); target.focus({ preventScroll: true }); };
+        target.onclick = event => {
+            event.stopPropagation();
+            view.dom.dispatchEvent(new CustomEvent("math-explanation-open", {
+                detail: { target, start: view.posAtDOM(target), index: 0, content: this.content, math: this.term, keyboard: event.detail === 0 }, bubbles: true
+            }));
+        };
+        return target;
+    }
+}
+
 function buildBlockMathDecorations(state: EditorState) {
     let doc: string | undefined;
     const macros = state.facet(livePreviewMacros);
@@ -1131,7 +1179,24 @@ function buildBlockMathDecorations(state: EditorState) {
     const selection = state.selection.main;
     const decos: DecorationEntry[] = [];
 
-    for (const range of state.field(parsedRangesField).filter(range => range.type === "blockMath")) {
+    for (const range of state.field(parsedRangesField)) {
+        if (range.type === "textTooltip") {
+            if (range.text.trim() && !findHighlightOverlaps(state, range.from, range.to) &&
+                (state.readOnly || !isFocused || selection.from >= range.to || selection.to <= range.from)) {
+                decos.push({ from: range.from, to: range.to, deco: Decoration.replace({
+                    widget: new TextExplanationWidget(range.text, range.explanation!, macros)
+                }) });
+            } else {
+                const raw = state.sliceDoc(range.from, range.to);
+                for (const match of raw.matchAll(/\\tooltip(?=[ \t]*\{)|[{}]/g)) {
+                    const from = range.from + match.index;
+                    decos.push({ from, to: from + match[0].length,
+                        deco: Decoration.mark({ class: match[0].length > 1 ? "cm-math-command" : "cm-math-brace" }) });
+                }
+            }
+            continue;
+        }
+        if (range.type !== "blockMath") continue;
         const findHit = findHighlightOverlaps(state, range.from, range.to);
         const overlapping = findHit || (!state.readOnly && isFocused !== false && selection.from <= range.to && selection.to >= range.from);
         if (overlapping || !range.text) {
@@ -1170,7 +1235,9 @@ function buildBlockMathDecorations(state: EditorState) {
 function displaySelectionChanged(before: EditorState, after: EditorState) {
     if (after.readOnly || after.field(editorFocusField) === false || before.selection.eq(after.selection)) return false;
     const a = before.selection.main, b = after.selection.main;
-    return after.field(parsedRangesField).some(r => r.type === "blockMath" &&
+    return after.field(parsedRangesField).some(r => r.type === "textTooltip"
+        ? (a.from < r.to && a.to > r.from) !== (b.from < r.to && b.to > r.from)
+        : r.type === "blockMath" &&
         (a.from <= r.to && a.to >= r.from) !== (b.from <= r.to && b.to >= r.from));
 }
 
@@ -1206,7 +1273,7 @@ function buildLiveDecorations(view: EditorView) {
         // CodeMirror only permits block decorations from a StateField. Display
         // math is handled by blockMathDecorationField below; this ViewPlugin
         // remains viewport-aware for inline decorations.
-        if (r.type === "blockMath") continue;
+        if (r.type === "blockMath" || r.type === "textTooltip") continue;
         const isVisible = view.visibleRanges.some(visible => r.from <= visible.to && r.to >= visible.from);
         const containsSelection = selection.from <= r.to && selection.to >= r.from;
         if (!isVisible && !containsSelection) continue;
