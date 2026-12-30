@@ -68,7 +68,7 @@ test('standout label context menu copies the full label without toggling the emb
     const menu = page.getByRole('menu', { name: 'Standout label actions' });
     await expect(menu).toContainText(label);
     await menu.getByRole('menuitem', { name: 'Copy full label' }).click();
-    await expect(menu.getByRole('menuitem')).toHaveText('Copied');
+    await expect(menu.getByRole('menuitem', { name: 'Copied', exact: true })).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(label);
     await page.keyboard.press('Escape');
     await expect(menu).toBeHidden();

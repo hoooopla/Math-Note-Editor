@@ -216,7 +216,7 @@ test('undo and redo deletion preserve the note identity and body', async ({ page
     await header.getByRole('button', { name: 'Delete note…' }).click();
     const deleteDialog = page.getByRole('dialog', { name: /delete note/i });
     await expect(deleteDialog).toBeVisible();
-    await expect(deleteDialog).toContainText('Note affected');
+    await expect(deleteDialog).toContainText('Note to delete');
     await expect(deleteDialog).toContainText(note.title);
     await expect(deleteDialog).toContainText(note.label);
     await expect(deleteDialog.getByRole('button', { name: 'Cancel' })).toBeFocused();

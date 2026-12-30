@@ -955,3 +955,13 @@ test('a pending upload is never overwritten by a Drive poll', async ({ page }) =
     expect(reads).toBe(0);
     expect(drive.patched()).toBe(2);
 });
+
+test('overlapping Drive editor mounts share one note load', async ({ page }) => {
+    let loads = 0;
+    page.on('request', request => {
+        const url = new URL(request.url());
+        if (url.pathname === '/drive/v3/files/file-1' && url.searchParams.has('fields')) loads++;
+    });
+    await openDriveEditor(page);
+    expect(loads).toBe(1);
+});

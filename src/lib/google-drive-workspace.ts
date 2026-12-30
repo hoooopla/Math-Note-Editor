@@ -358,6 +358,22 @@ export async function listDriveNotes(signal: AbortSignal) {
     return files.filter(file => file.mimeType !== FOLDER_MIME && /\.md$/i.test(file.name));
 }
 
+// Remounts can request the same body before the first read finishes.
+// A new workspace or revision replaces the file object and gets a fresh read.
+const pendingNoteLoads = new WeakMap<DriveFile, Promise<BlockData>>();
+
+async function loadDriveNote(id: string, file: DriveFile): Promise<BlockData> {
+    const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version,sha256Checksum`)).json() as DriveFile;
+    const { data, content } = parseFrontmatter(await readText(file.id));
+    const current = fileByBlockId.get(id);
+    if (latest.id !== file.id || current?.id !== file.id || (current !== file && current.version !== latest.version)) {
+        throw new Error('Drive note changed while loading. Please reload.');
+    }
+    fileByBlockId.set(id, latest);
+    driveEvent('load', folder?.id, file, latest);
+    return { id, title: normalizeBlockTitle(metadataText(data.title, latest.name.replace(/\.md$/i, ''))), label: normalizeBlockLabel(metadataText(data.label, latest.name.replace(/\.md$/i, ''))), content, references: computeReferences(content), revision: latest.version, _fileMeta: { driveFileId: latest.id, version: latest.version, fileName: latest.name } };
+}
+
 export const googleDriveWorkspace = {
     get requiresSignIn() { return !accessToken; },
     async renewSession() { await authorize(); },
@@ -444,15 +460,15 @@ export const googleDriveWorkspace = {
     },
     async loadBlock(id: string): Promise<BlockData | null> {
         const file = fileByBlockId.get(id); if (!file) return null;
-        const latest = await (await driveFetch(`/drive/v3/files/${encodeURIComponent(file.id)}?fields=id,name,modifiedTime,version,sha256Checksum`)).json() as DriveFile;
-        const { data, content } = parseFrontmatter(await readText(file.id));
-        const current = fileByBlockId.get(id);
-        if (latest.id !== file.id || current?.id !== file.id || (current !== file && current.version !== latest.version)) {
-            throw new Error('Drive note changed while loading. Please reload.');
+        const pending = pendingNoteLoads.get(file);
+        if (pending) return pending;
+        const load = loadDriveNote(id, file);
+        pendingNoteLoads.set(file, load);
+        try {
+            return await load;
+        } finally {
+            pendingNoteLoads.delete(file);
         }
-        fileByBlockId.set(id, latest);
-        driveEvent('load', folder?.id, file, latest);
-        return { id, title: normalizeBlockTitle(metadataText(data.title, latest.name.replace(/\.md$/i, ''))), label: normalizeBlockLabel(metadataText(data.label, latest.name.replace(/\.md$/i, ''))), content, references: computeReferences(content), revision: latest.version, _fileMeta: { driveFileId: latest.id, version: latest.version, fileName: latest.name } };
     },
     async addBlock(data: Partial<BlockData>) {
         const block = { id: uuidv4(), title: normalizeBlockTitle(metadataText(data.title, 'New Block')), label: normalizeBlockLabel(metadataText(data.label, 'block')), content: data.content || '' };
