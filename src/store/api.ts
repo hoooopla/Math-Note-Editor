@@ -169,6 +169,7 @@ let connectedLocalRecoveryId: string | null = null;
 let useServer = true;
 let inflightKeepaliveBytes = 0;
 const MAX_NOTE_KEEPALIVE_BYTES = 60 * 1024;
+const viewerSources = new Map<string, File>();
 const viewerAssets = new Map<string, File>();
 const LOCAL_BACKUP_DIRECTORY = '.math-note-backups';
 
@@ -341,7 +342,7 @@ const getFileLocationByBlockId = async (
                 const { data } = parseFrontmatter(text);
                 // In recursive search, if we check by file name alone and there are duplicate names in diff folders, it might give the first.
                 // It is better to rely on data.id first, or name replacing.
-                if (metadataText(data.id) === id || entry.name.replace('.md', '') === id) {
+                if (metadataText(data.id, (currentPath ? currentPath + '/' : '') + entry.name.replace('.md', '')) === id) {
                     return {
                         handle: entry,
                         directory: currentHandle,
@@ -366,6 +367,29 @@ const getDirectoryForPath = async (root: FileSystemDirectoryHandle, parts: strin
     for (const part of parts) current = await current.getDirectoryHandle(part, { create });
     return current;
 };
+
+export async function readNoteSource(block: BlockData): Promise<{ path: string; text: string; simulated?: boolean }> {
+    if (api.mode === 'server') {
+        const response = await fetch(`/api/blocks/${encodeURIComponent(block.id)}/source`, { cache: 'no-store' });
+        if (response.ok) return response.json();
+    } else if (api.mode === 'google') {
+        const { previewDriveConflict } = await import('../lib/google-drive-workspace');
+        const { file, text } = await previewDriveConflict(block);
+        return { path: file.name, text };
+    } else if (api.mode === 'viewer') {
+        const path = block._fileMeta?.fileName;
+        const file = viewerSources.get(path);
+        if (file) return { path: path.replace(/^[^/]+\//, ''), text: await file.text() };
+    } else if (api.mode === 'local') {
+        const entry = await getFileLocationByBlockId(block.id);
+        if (entry) {
+            const text = await (await entry.handle.getFile()).text();
+            if (metadataText(parseFrontmatter(text).data.id, entry.relativePath.replace(/\.md$/, '')) === block.id)
+                return { path: entry.relativePath, text };
+        }
+    }
+    throw new Error('Cannot verify this Markdown file. Refresh the note and try again.');
+}
 
 export const api: BackendApi = {
     mode: "none",
@@ -626,8 +650,10 @@ export const api: BackendApi = {
     setViewerFiles: (files) => {
         useServer = false;
         viewerAssets.clear();
+        viewerSources.clear();
         for (const file of Array.from(files)) {
             const relativePath = file.webkitRelativePath.replace(/\\/g, '/');
+            if (file.name.endsWith('.md')) viewerSources.set(relativePath || file.name, file);
             const assetsMarker = relativePath.indexOf('/assets/');
             const assetPath = relativePath.startsWith('assets/')
                 ? relativePath

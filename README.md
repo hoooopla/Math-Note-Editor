@@ -15,7 +15,7 @@ You can work through this structure without repeatedly leaving the note you are 
 ## Documentation
 
 - [User guide](USER_GUIDE.md) and [sample workspace](examples/manifolds) for a guided tour.
-- [Writing Markdown files](AUTHORING.md) and [AI instructions and prompt](AI_AUTHORING.md) for creating compatible notes.
+- [Writing Markdown files](AUTHORING.md) and [AI instructions and prompt](AI_AUTHORING.md) for creating compatible notes. See also [workspace agent setup](AI_AUTHORING.md#optional-workspace-instructions).
 - [Google Drive setup](GOOGLE_DRIVE_SETUP.md) and [changelog](CHANGELOG.md).
 - [Architecture](ARCHITECTURE.md), [Blocks View design](BLOCKS-VIEW-DESIGN.md), [published reader](packages/note-reader/README.md) and [TikZ renderer](public/vendor/README.md).
 - [Performance testing](PERFORMANCE_TESTING.md) and [release checklist](RELEASE_CHECKLIST.md).

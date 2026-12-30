@@ -1196,6 +1196,26 @@ app.put("/api/blocks/:id", trackWorkspaceWrite(async (req, res) => {
     }
 }));
 
+app.get("/api/blocks/:id/source", async (req, res) => {
+    const id = req.params.id;
+    try {
+        res.setHeader('Cache-Control', 'no-store');
+        if (isTestMode) {
+            const block = await ensureBlockContent(id);
+            if (!block) return res.sendStatus(404);
+            const { title, label, content } = block;
+            return res.json({ path: makeInitialBlockFilename(title, id), text: stringifyFrontmatter({ id, title, label }, content || ''), simulated: true });
+        }
+        const filename = blockIdToFileMap.get(id);
+        if (!filename) return res.sendStatus(404);
+        const file = path.join(BLOCKS_DIR, filename);
+        rejectWorkspaceSymlinks(file);
+        const text = await fs.readFile(file, 'utf8');
+        if (blockFileId(parseFrontmatter(text).data, filename) !== id) return res.sendStatus(409);
+        res.json({ path: filename, text });
+    } catch { res.sendStatus(409); }
+});
+
 app.get("/api/blocks/:id/raw", async (req, res) => {
     try {
         const id = req.params.id;

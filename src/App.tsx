@@ -1,9 +1,11 @@
+import { DeletionDetails } from './components/DeletionDetails';
 import { driveActivity } from './lib/drive-diagnostics';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { SourceMenu } from './components/SourceMenu';
 import { DriveSync } from './components/DriveSync';
 import { DriveDiagnostics } from './components/DriveDiagnostics';
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from "react";
@@ -572,6 +574,7 @@ export default function App() {
                 "--math-block-padding-y": `${settings.mathBlockPaddingY ?? 4}px`
             } as React.CSSProperties}
         >
+            <SourceMenu />
             <div className="flex h-12 w-full min-w-0 shrink-0 items-center justify-between gap-2 border-b border-outline bg-surface px-2 sm:px-4" data-testid="app-toolbar">
                 <div className="flex min-w-0 items-center gap-4">
                     <h1 className="flex min-w-0 items-center gap-2 whitespace-nowrap text-[16px] font-bold tracking-tight text-primary" aria-label="Math Note Editor">
@@ -1083,7 +1086,7 @@ export default function App() {
                         </div> : <div className="mt-3 space-y-3 text-sm text-secondary">
                             <p>{actionRequest!.detail}</p>
                             {!!actionRequest!.notes?.length && <div>
-                                <p className="mb-1.5 text-xs font-medium text-secondary">{actionRequest!.notes!.length === 1 ? 'Note affected' : `${actionRequest!.notes!.length} notes affected`}</p>
+                                <p className="mb-1.5 text-xs font-medium text-secondary">{actionRequest!.deletion ? 'Note to delete' : actionRequest!.notes!.length === 1 ? 'Note affected' : `${actionRequest!.notes!.length} notes affected`}</p>
                                 <ul className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-outline bg-base/60 p-2">
                                     {actionRequest!.notes!.map((note, index) => <li key={`${note.label || note.title}-${index}`} className="min-w-0 px-1 py-0.5">
                                         <div className="break-words font-semibold text-primary">{note.title || 'Untitled note'}</div>
@@ -1091,6 +1094,7 @@ export default function App() {
                                     </li>)}
                                 </ul>
                             </div>}
+                            {actionRequest?.deletion && <DeletionDetails {...actionRequest.deletion} label={actionRequest.notes![0].label!} />}
                         </div>}
                         <div className="mt-5 flex justify-end gap-2">
                             <button data-confirm-cancel type="button" className="rounded-lg px-3 py-1.5 text-sm text-secondary hover:bg-outline"

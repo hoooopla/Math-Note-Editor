@@ -106,7 +106,13 @@ test('embedded title menu removes one link or deletes the shared note with confi
         await expect(dialog).toContainText(child.label);
         await expect(dialog).toContainText('2 references in 1 other note');
         await expect(dialog).toContainText('Child notes will be kept');
-        await dialog.getByRole('button', { name: index ? 'Delete note' : 'Cancel' }).click();
+        await dialog.getByText("Notes with broken references (1)").click();
+        await dialog.getByRole("button", { name: "Parent", exact: true }).click();
+        await expect(dialog.locator("mark")).toHaveCount(2);
+        await dialog.getByText("Child notes kept (1)").click();
+        await dialog.getByRole("button", { name: "Nested" }).click();
+        await expect(dialog).toContainText("Nested body");
+        await dialog.getByRole('button', { name: index ? 'Delete note' : 'Cancel', exact: true }).click();
     }
     await expect(titles).toHaveCount(0);
     expect((await read(nested.id)).content).toBe(nested.content);
@@ -172,4 +178,27 @@ test('locked target protects shared actions in an unlocked parent', async ({ pag
     await page.getByRole('tab', { name: /editable-parent/ }).click();
     await titles.first().click({ button: 'right' });
     await expect(action('Edit block title')).toBeEnabled();
+});
+
+test('selected text menu cuts and pastes via editor handlers', async ({ page, request }) => {
+    await request.post('/api/test/reset');
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => 'https://example.org' } }));
+    await page.goto('/');
+    const editor = page.locator('.cm-content[contenteditable=true]').first();
+    await editor.click();
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.insertText('example');
+    const select = async () => {
+        await page.keyboard.press('ControlOrMeta+a');
+        await editor.getByText('example', { exact: true }).click({ button: 'right', position: { x: 10, y: 8 } });
+    };
+    await select();
+    await page.getByRole('menuitem', { name: 'Paste', exact: true }).click();
+    await expect(editor).toContainText('example');
+    await page.keyboard.press('ControlOrMeta+a');
+    await expect(editor).toContainText('https://example.org');
+    await page.keyboard.insertText('example');
+    await select();
+    await page.getByRole('menuitem', { name: 'Cut', exact: true }).click();
+    await expect(editor).not.toContainText('example');
 });

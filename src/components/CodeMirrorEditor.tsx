@@ -1045,11 +1045,13 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
         lastReplayRevisionRef.current = replayRevision;
         if (viewRef.current) {
             const currentDoc = viewRef.current.state.doc.toString();
+            // CodeMirror uses LF offsets even for CRLF source files.
+            const incoming = content.includes('\r') ? content.replace(/\r\n?/g, '\n') : content;
             // The store protects dirty drafts. Ignore lagging React props, but
             // let clean focused views follow disk changes using a mapped edit.
-            if (content !== currentDoc && (!blockId || useStore.getState().blocksById[blockId]?.content === content)) {
+            if (incoming !== currentDoc && (!blockId || useStore.getState().blocksById[blockId]?.content === content)) {
                 let start = 0;
-                while (start < currentDoc.length && start < content.length && currentDoc[start] === content[start]) {
+                while (start < currentDoc.length && start < incoming.length && currentDoc[start] === incoming[start]) {
                     start++;
                 }
                 
@@ -1057,20 +1059,20 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                 // delete the original instead of the pasted copy. Prefer the
                 // recorded edit boundary only when it gives the exact same text.
                 if (isHistoryReplay && selectionRestore?.origin.blockId === blockId &&
-                    currentDoc.length !== content.length && currentDoc.includes('[[')) {
+                    currentDoc.length !== incoming.length && currentDoc.includes('[[')) {
                     const saved = selectionRestore.selection;
                     const head = saved.ranges[saved.mainIndex].head;
-                    const delta = content.length - currentDoc.length;
+                    const delta = incoming.length - currentDoc.length;
                     const boundary = head - Math.max(0, delta);
                     if (boundary >= 0 && boundary < start &&
-                        currentDoc.slice(boundary + Math.max(0, -delta)) === content.slice(head)) {
+                        currentDoc.slice(boundary + Math.max(0, -delta)) === incoming.slice(head)) {
                         start = boundary;
                     }
                 }
 
                 let endCurrent = currentDoc.length - 1;
-                let endContent = content.length - 1;
-                while (endCurrent >= start && endContent >= start && currentDoc[endCurrent] === content[endContent]) {
+                let endContent = incoming.length - 1;
+                while (endCurrent >= start && endContent >= start && currentDoc[endCurrent] === incoming[endContent]) {
                     endCurrent--;
                     endContent--;
                 }
@@ -1080,7 +1082,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
                     changes: {
                         from: start, 
                         to: endCurrent + 1, 
-                        insert: content.slice(start, endContent + 1) 
+                        insert: incoming.slice(start, endContent + 1)
                     }
                 });
             }
@@ -1178,6 +1180,7 @@ export function CodeMirrorEditor({ blockId, isReadOnly, content, onBlur, onChang
     return <><div
         ref={containerRef}
         className="w-full"
+        data-source-id={blockId}
         data-editor-dormant={isDormant ? "true" : "false"}
         data-editor-read-only={isReadOnly ? "true" : "false"}
         data-editor-wants-focus={isFocused ? "true" : "false"}

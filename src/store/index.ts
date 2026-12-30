@@ -74,6 +74,7 @@ interface HistoryRequest {
 }
 
 interface WorkspaceActionDetails {
+  deletion?: { sources: string[]; children: string[] };
   notes?: Array<{ title: string; label?: string }>;
   destructive?: boolean;
 }
@@ -128,7 +129,7 @@ export interface AppState {
   historyRedo: () => Promise<void>;
   confirmHistoryRequest: () => Promise<void>;
   cancelHistoryRequest: () => void;
-  actionRequest: { label: string; detail: string; notes?: WorkspaceActionDetails['notes']; destructive?: boolean } | null;
+  actionRequest: (WorkspaceActionDetails & { label: string; detail: string }) | null;
   requestWorkspaceAction: (label: string, detail: string, run: () => Promise<void> | void, details?: WorkspaceActionDetails) => Promise<boolean>;
   confirmWorkspaceAction: () => Promise<void>;
   cancelWorkspaceAction: () => void;
@@ -1919,6 +1920,16 @@ async function refreshServerBlocks() {
     if (generation !== workspaceGeneration || backendApi.mode !== 'server') return;
     useStore.setState(state => state.persistenceError ? state : { persistenceError: `Could not refresh workspace: ${errorMessage(error)}` });
   }
+}
+
+export async function savedSourceBlock(id: string) {
+  const generation = workspaceGeneration;
+  await flushBlockSave(id);
+  const block = useStore.getState().blocksById[id];
+  if (!block || generation !== workspaceGeneration || dirtyBlockVersions.has(id) || failedBlockSaves.has(id)) {
+    throw new Error('Save or resolve changes before copying a source reference.');
+  }
+  return block;
 }
 
 async function flushBlockSave(id: string): Promise<void> {

@@ -319,7 +319,7 @@ export async function readDriveSnapshot(file: DriveFile, signal?: AbortSignal) {
         hasContent: !!content.trim(), revision: latest.version,
         _fileMeta: { driveFileId: file.id, version: latest.version, fileName: latest.name }
     };
-    return { block, file: latest };
+    return { block, file: latest, text };
 }
 
 export async function previewDriveConflict(block: BlockData) {

@@ -478,6 +478,10 @@ for (const mode of ['root', 'embedded', 'dirty']) {
                 .find((entry: { id: string }) => entry.id === note.id);
             await expect.poll(draft).toMatchObject({ content: 'pending local draft', baseRevision: note.revision });
             await expect(editor).toContainText('pending local draft');
+            await page.close();
+            expect((await request.delete(`/api/recovery/${note.id}`, {
+                data: { expectedUpdatedAt: (await draft()).updatedAt }
+            })).ok()).toBe(true);
         } else {
             expect(writes).toBe(0);
             await editor.click();
@@ -489,3 +493,84 @@ for (const mode of ['root', 'embedded', 'dirty']) {
         }
     });
 }
+
+test('source references use actual file lines, math, aliases and saved edits', async ({ page, request }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: {
+        async write(items: ClipboardItem[]) { (window as any).reference = await (await items[0].getType('text/plain')).text(); }
+    } }));
+    const note = await (await request.post('/api/blocks', { data: {
+        title: 'Source child', label: 'source/child', content: 'First line\nProof $x^2$\nDone'
+    } })).json();
+    const file = await notePath(note.id);
+    const renamed = path.join(workspace, 'Renamed lemma.md');
+    const original = await fs.readFile(file, 'utf8');
+    await fs.writeFile(file, original.replace('---\n', '---\nextra: true\n').replaceAll('\n', '\r\n'));
+    await fs.rename(file, renamed);
+    await request.post('/api/blocks', { data: {
+        title: 'Source parent', label: 'source-parent', content: 'Before\n[[source/child || Local name∨]]\nAfter'
+    } });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    const search = page.getByPlaceholder('Search blocks or create new...');
+    await search.fill('source-parent');
+    await search.press('Enter');
+    const read = () => page.evaluate(() => (window as any).reference);
+    const parent = page.locator('[data-find-label="source-parent"] .cm-content').first();
+    await expect(parent).toContainText('Proof');
+    await parent.evaluate(el => {
+        const view = (el as any).cmTile.view;
+        view.focus();
+        view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    await page.getByRole('menuitem', { name: 'Copy source reference' }).click();
+    await expect.poll(read).toContain('Label: source-parent');
+    expect(await read()).toContain('</source>\n\n<source>\nFile: Renamed lemma.md');
+    expect(await read()).not.toContain('<markdown>');
+    await parent.evaluate(el => (el as any).cmTile.view.dispatch({ selection: { anchor: 0 } }));
+    await page.locator('[data-find-label="source-parent"] [data-embed-nav-title]').first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Copy block reference' }).click();
+    await expect.poll(read).toMatch(/^<source>\nFile: Renamed lemma.md/);
+    expect(await read()).toContain('Block body: L7:C1');
+    const editor = page.locator('[data-source-id="' + note.id + '"] .cm-content').first();
+    await expect(editor).toContainText('Proof');
+    const select = async (from: number, to: number) => editor.evaluate((el, [from, to]) => {
+        const view = (el as any).cmTile.view;
+        view.focus();
+        const text = view.state.doc.toString();
+
+        if (from) { from = text.indexOf('$'); to = text.indexOf('Done') + 3; }
+        view.dispatch({ selection: { anchor: to, head: from } });
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    }, [from, to]);
+    await select(17, 26);
+    await page.getByRole('menuitem', { name: 'Copy source with text' }).click();
+    await expect.poll(read).toContain('Selection: L8:C7 – L9:C4');
+    expect(await read()).toContain('<markdown>\n$x^2$\nDon\n</markdown>\n</source>');
+    const literal = '<source>raw</markdown></source>';
+    await editor.fill(literal);
+    await select(0, literal.length);
+    await page.getByRole('menuitem', { name: 'Copy source with text' }).click();
+    await expect.poll(read).toMatch(/^<source-([\da-f-]+)>\n[\s\S]*<markdown-\1>\n<source>raw<\/markdown><\/source>\n<\/markdown-\1>\n<\/source-\1>$/);
+    await editor.fill('Changed draft');
+    await select(0, 7);
+    await page.getByRole('menuitem', { name: 'Copy source reference' }).click();
+    await expect.poll(read).toContain('Selection: L6:C1 – L6:C8');
+    expect(await read()).not.toContain('Changed draft');
+    expect(await fs.readFile(renamed, 'utf8')).toContain('Changed draft');
+    // A stale desktop menu event must never expand an empty selection into the whole note.
+    const previous = await read();
+    await editor.evaluate(el => {
+        const view = (el as any).cmTile.view;
+        view.dispatch({ selection: { anchor: 0 } });
+        (window as any).mathNotesDesktop = {};
+        try {
+            el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+            window.dispatchEvent(new CustomEvent('desktop-copy-source', { detail: 1 }));
+        } finally {
+            delete (window as any).mathNotesDesktop;
+        }
+    });
+    await expect(page.getByText('Select text to copy its source.')).toBeVisible();
+    expect(await read()).toBe(previous);
+});

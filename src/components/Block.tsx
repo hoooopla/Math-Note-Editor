@@ -1,3 +1,4 @@
+import { copyBlockReference } from '../lib/source-reference';
 import { requestNoteDeletion } from './requestNoteDeletion';
 import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
@@ -468,6 +469,10 @@ export function Block({ block, isFocused, focusDirection, focusX, macros, setAct
                                     <MoreHorizontal size={17} />
                                 </summary>
                                 <div className="absolute right-0 top-full z-50 mt-1 min-w-44 overflow-hidden rounded-lg border border-outline bg-base py-1 font-sans text-xs text-primary shadow-xl shadow-black/30">
+                                    <button className="block w-full px-3 py-2 text-left hover:bg-surface" onClick={e => {
+                                        e.currentTarget.closest('details')?.removeAttribute('open');
+                                        copyBlockReference(block.id);
+                                    }}>Copy block reference</button>
                                     {backendMode === "server" && (
                                         <a
                                             href={`/api/blocks/${block.id}/raw`}

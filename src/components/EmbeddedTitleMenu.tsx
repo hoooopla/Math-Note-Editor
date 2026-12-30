@@ -1,3 +1,4 @@
+import { copyBlockReference } from '../lib/source-reference';
 import { requestNoteDeletion } from './requestNoteDeletion';
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -158,6 +159,7 @@ export function EmbeddedTitleMenu({ anchor, block, alias, readOnly, view, positi
                         try { await navigator.clipboard.writeText(block.label); setCopied(true); }
                         catch { setError('Clipboard unavailable. Copy the label above.'); }
                     }}>{copied ? 'Copied' : 'Copy full label'}</button>
+                    <button role="menuitem" className={action} onClick={() => { close(); copyBlockReference(block.id); }}>Copy block reference</button>
                     {!anchor.labelOnly && <button role="menuitem" className={action} onClick={() => {
                         const index = buildBacklinkIndex(getOrderedBlocks(useStore.getState()));
                         setSources(index[block.label] ?? []);

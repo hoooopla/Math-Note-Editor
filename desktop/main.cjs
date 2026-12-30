@@ -402,6 +402,14 @@ async function createWindow() {
       } catch { /* Fall back to native edit actions if the renderer is unavailable. */ }
     }
     const template = editorContextMenuTemplate(params, mainWindow.webContents, selectedSpelling, workspaceHistory);
+    if (workspaceHistory) {
+      template.push({ type: 'separator' });
+      ['Copy source reference', 'Copy source with text', 'Copy block reference'].forEach((label, index) => {
+        if (index < 2 && !params.selectionText) return;
+        template.push({ label, click: () => contents.executeJavaScript(
+          `window.dispatchEvent(new CustomEvent('desktop-copy-source', { detail: ${index} }))`, true) });
+      });
+    }
     if (template.length) Menu.buildFromTemplate(template).popup({ window: mainWindow });
   });
   const openExternal = url => {

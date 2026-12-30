@@ -104,3 +104,7 @@ A \arrow[r,"f"] & B
 ## Before sharing
 
 Check unique IDs and labels, resolve each link from its own file, include assets, then open a copy and inspect headings, equations, diagrams and expanded blocks. A generic Markdown preview cannot verify these behaviors. See [AI instructions](AI_AUTHORING.md) and [editor controls](USER_GUIDE.md).
+
+## Source coordinates
+
+Copied ranges count from the start of the actual file, including YAML and blank lines. Lines and columns start at 1. The end is exclusive. Count columns as UTF-16 code units (an emoji such as 😀 counts as two). Tabs count as one. Treat CRLF as one line break. Clipboard text uses LF. For example, `L8:C2 – L8:C5` selects `abc` on a line reading `XabcY`. Use the original bytes for revision checks. See [safe editing](AI_AUTHORING.md#before-writing).
